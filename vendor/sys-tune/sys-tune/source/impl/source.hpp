@@ -71,5 +71,7 @@ class Source {
     virtual int GetChannelCount() = 0;
 };
 
-std::unique_ptr<Source> OpenFile(const char *path);
+std::unique_ptr<Source> OpenFile(const char *path, bool (*cancelled)() = nullptr);
 SourceType GetSourceType(const char* path);
+void InitializeStreaming();
+void ExitStreaming();

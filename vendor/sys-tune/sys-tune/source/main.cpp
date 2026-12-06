@@ -8,12 +8,13 @@
 
 extern "C" {
 u32 __nx_applet_type     = AppletType_None;
-u32 __nx_fs_num_sessions = 1;
+u32 __nx_fs_num_sessions = 3;
 
 // TODO(TJ): calculate minimum heap
 // TODO(TJ): calculate reasonable amount of heap for playlist entries.
 void __libnx_initheap(void) {
-    static char inner_heap[1024 * 250];
+    // curl/TLS, the bounded stream buffer and decoder share this fixed budget.
+    static char inner_heap[4 * 1024 * 1024];
     extern char *fake_heap_start;
     extern char *fake_heap_end;
 
@@ -37,9 +38,15 @@ void __appInit() {
     R_ABORT_UNLESS(audWrapperInitialize());
     R_ABORT_UNLESS(pm::Initialize());
     R_ABORT_UNLESS(sdmc::Open());
+    R_ABORT_UNLESS(fsdevMountSdmc());
+    R_ABORT_UNLESS(timeInitialize());
+    InitializeStreaming();
 }
 
 void __appExit(void) {
+    ExitStreaming();
+    timeExit();
+    fsdevUnmountAll();
     sdmc::Close();
     pm::Exit();
     audWrapperExit();
@@ -54,7 +61,7 @@ namespace {
 
     alignas(0x1000) u8 gpioThreadBuffer[0x1000];
     alignas(0x1000) u8 pmdmntThreadBuffer[0x1000];
-    alignas(0x1000) u8 tuneThreadBuffer[0x6000];
+    alignas(0x1000) u8 tuneThreadBuffer[0x20000];
 
 }
 

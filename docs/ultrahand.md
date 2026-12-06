@@ -5,11 +5,11 @@ play/pause, Favorites → songs, Albums → songs, and Artists → albums → so
 English and Spanish follow the console language. Lists are paged and retain the
 selected row when returning from an album or artist.
 
-The overlay uses **sys-tune 2.0.0 / IPC API 4** for background audio. The included
-sys-tune module is built from pinned upstream source; it plays local files.
-Navidrome tracks are downloaded to SD as MP3 up to 192 kbps before queueing.
-Closing the overlay leaves sys-tune playing. Network access and downloads run
-on a worker, not in the overlay drawing/input loop.
+The overlay uses a Navidrome NX extension of **sys-tune 2.0.0 / IPC API 5** for
+background audio. It supports direct HTTP(S) streaming and optional SD downloads
+as MP3 up to 192 kbps. Streaming is the default. Closing the overlay leaves
+sys-tune playing; its own network connection continues without the frontend.
+Library requests and optional downloads run on an overlay worker.
 
 ## Build
 
@@ -41,6 +41,10 @@ docker build --target overlay-artifact --output type=local,dest=dist/ultrahand .
    not a second module to install beside it.
 5. Reboot the console to start sys-tune, then open Navidrome NX in Ultrahand.
 
+Streaming requires both the updated overlay and the included API 5 audio module.
+An older API 4 module can still play downloaded files; the overlay asks you to
+update and reboot when you try streaming with it.
+
 If the module prevents booting, remove its `boot2.flag` from that contents
 folder on the SD card to disable automatic startup.
 
@@ -50,20 +54,35 @@ folder on the SD card to disable automatic startup.
 - L / R: previous / next track from any page.
 - X: play/pause from any page.
 - B: return to the previous list; from Home, close/return to Ultrahand.
-- Stop and clear queue: release the current queue, including its cache protection.
+- Stop and clear queue: available below the playback controls on every page;
+  stops playback and releases the current queue, including its cache protection.
+- Playback mode: toggle between **Streaming** (default) and **Download page**.
+- Home → Play downloaded songs: browse songs already saved by this overlay and
+  play them without downloading or making an audio network request. It lists
+  downloads for the currently signed-in account; saved login is still required.
 
-Select a song to download and queue its **displayed page, up to 10 tracks**, in
-server order, starting at that song. Wait until the download counter finishes
-before closing the overlay. Previous/next and automatic advancement work within
-that cached page even with the overlay closed or Wi-Fi disconnected. Open the
-next page and select a song to load more. A failed download keeps the previous
-queue; B cancels an in-progress list/download operation when returning from a
-collection. If exiting entirely, unfinished downloads are cancelled.
+Select a song to queue its **displayed page, up to 10 tracks**, in server order,
+starting at that song. In Streaming mode, audio starts as data arrives and needs
+Wi-Fi throughout playback. No complete song is downloaded or saved to SD. In
+Download page mode, wait until the download counter finishes before closing the
+overlay; the page then plays offline. Play downloaded songs always uses existing
+SD audio regardless of the mode setting. Previous/next and automatic advancement
+work within the queued page. A failed download keeps the previous queue; B
+cancels in-progress list/download operations, and Stop cancels pending playback.
 
 ## Limits and storage
 
 - This is a separate player from the Borealis app and Android web remote; those
   continue to use the app's own queue. They do not control sys-tune.
+- Streaming: fixed 128 KiB audio buffer, TLS certificate verification enabled,
+  redirects rejected, and a 15-second no-data timeout. Stop/next interrupt a
+  waiting network read. Seeking within a live stream is unsupported.
+- The extended module has a fixed 4 MiB heap and 128 KiB playback-thread stack.
+  Streaming queue descriptors in `/switch/navidrome_nx/overlay-streams` contain
+  account identity and song metadata, never passwords or authenticated URLs.
+  The service reads the saved login when opening each stream and rejects a
+  descriptor for a different account. Logging out prevents later stream opens;
+  an already-open connection may continue until stopped or the track ends.
 - Cache: `/switch/navidrome_nx/overlay-cache`, at most 256 MiB of MP3 files,
   maximum 24 MiB per track. Files are written directly to SD using bounded curl
   buffers. No whole song is held in overlay RAM.
@@ -79,16 +98,20 @@ collection. If exiting entirely, unfinished downloads are cancelled.
 - Artwork: bounded 128 KiB download, at most 256×256 source pixels, rendered at
   128×128. Missing or invalid artwork uses a placeholder and does not interrupt
   music. Artwork requires network access when the current track changes.
-- Favorites responses are downloaded to a temporary SD file (up to 8 MiB) and
-  parsed one song at a time, retaining only the displayed ten-song page. The
-  temporary file is removed on success or failure. Other library responses are
-  capped at 512 KiB; extremely large artist indices can exceed that limit.
+- Library responses are downloaded to a temporary SD file (up to 8 MiB) and
+  parsed one entry at a time, retaining only the displayed ten-item page.
+  This includes Favorites, the complete Artists index, artist albums, and album
+  songs. The temporary file is removed on success or failure.
 
 ## Validation status
 
 Docker builds the `.ovl` and `exefs.nsp`. Native tests cover authenticated
 browsing, pagination, account-separated filenames, streamed writes and byte
 limits, cache eviction/protected tracks, metadata, and cancellation cleanup.
+Streaming tests cover playback startup before the full response arrives,
+reading a response larger than the buffer, cancellation, HTTP failures, redirect
+rejection, and decoding an original MP3 test tone without seeking. Downloaded
+listing and stream descriptors are tested for account separation.
 The package check verifies the NRO magic, ExeFS contents, sysmodule program ID,
 and boot flag.
 
@@ -98,6 +121,9 @@ reported Favorites failure is resolved on that console. In-game audio mixing,
 broader firmware / Atmosphère / Ultrahand compatibility, suspend/resume,
 repeated open/close, artwork, and controller navigation still need dedicated
 hardware validation.
+Direct streaming, the new audio-module memory budget, and downloaded playback
+from the new Home button still require Switch validation after installing both
+updated files and rebooting.
 
 ## Upstream and licensing
 

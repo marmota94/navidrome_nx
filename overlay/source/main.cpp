@@ -13,6 +13,7 @@
 #include "login.hpp"
 #include "library.hpp"
 #include "cache.hpp"
+#include "playback_files.hpp"
 
 namespace {
 bool spanish = false, networkReady = false;
@@ -41,12 +42,15 @@ std::vector<unsigned char> cover(const Api& api, const std::string& id) {
 class PlayerGui;
 PlayerGui* activePlayer = nullptr;
 class PlayerGui : public tsl::Gui {
+    static constexpr size_t FirstContentRow = 3; // Transport, Stop and playback mode.
     tsl::elm::List* list = nullptr;
     tsl::elm::ListItem* notice = nullptr;
     std::vector<tsl::elm::Element*> rows;
     std::vector<overlay::Page> history;
     overlay::Page page;
     bool home = true, connected = false, playing = false;
+    bool streamPlayback = true;
+    u32 serviceVersion = 0;
     std::string message, currentPath, requestedArt;
     Entry current;
     TuneCurrentStats stats{};
@@ -66,15 +70,16 @@ class PlayerGui : public tsl::Gui {
         auto rc = tuneInitialize();
         if (R_FAILED(rc)) { status(tr("sys-tune unavailable; install it and reboot", "sys-tune no disponible; instálalo y reinicia")); return; }
         u32 version = 0;
-        if (R_FAILED(tuneGetApiVersion(&version)) || version != 4) {
-            tuneExit(); status(tr("Requires sys-tune API 4 (2.0.0)", "Requiere sys-tune API 4 (2.0.0)")); return;
+        if (R_FAILED(tuneGetApiVersion(&version)) || (version != 4 && version != 5)) {
+            tuneExit(); status(tr("Requires compatible sys-tune API 4 or 5", "Requiere sys-tune API 4 o 5 compatible")); return;
         }
+        serviceVersion = version;
         connected = true;
     }
-    bool start(std::function<std::function<void()>(std::shared_ptr<Api>)> work) {
+    bool start(std::function<std::function<void()>(std::shared_ptr<Api>)> work, bool needsNetwork = true) {
         if (busy()) { status(tr("Loading… please wait", "Cargando… espera")); return false; }
         try {
-            if (!networkReady) throw std::runtime_error(tr("Network unavailable", "Red no disponible"));
+            if (needsNetwork && !networkReady) throw std::runtime_error(tr("Network unavailable", "Red no disponible"));
             auto config = loadLoginConfig();
             if (!config) throw std::runtime_error(tr("Sign in using the Navidrome NX app first", "Inicia sesión en Navidrome NX primero"));
             activeApi = std::make_shared<Api>(config.get());
@@ -91,17 +96,18 @@ class PlayerGui : public tsl::Gui {
         if (busy()) { status(tr("Loading… please wait", "Cargando… espera")); return; }
         rememberFocus();
         if (home) homeFocus = page.focus;
-        if (target.items.empty()) target.focus = 1;
+        if (target.items.empty()) target.focus = FirstContentRow;
         const auto expected = generation;
         start([this, target, push, expected](auto api) {
-            auto result = overlay::browse(*api, target);
+            auto result = target.collection == overlay::Collection::Downloaded
+                ? overlay::downloadedPage(*api, target) : overlay::browse(*api, target);
             return [this, result = std::move(result), push, expected]() mutable {
                 if (generation != expected) return;
                 if (push && !home) history.push_back(page);
                 home = false; page = std::move(result); rebuild(page.focus);
                 status(page.items.empty() ? tr("No songs or albums found", "No se encontraron canciones ni álbumes") : tr("Ready", "Listo"));
             };
-        });
+        }, target.collection != overlay::Collection::Downloaded);
     }
     std::set<std::string> protectedQueue() {
         std::set<std::string> files;
@@ -116,23 +122,36 @@ class PlayerGui : public tsl::Gui {
     }
     void playPage(size_t selected) {
         connect(); if (!connected || busy() || selected >= page.items.size()) return;
+        const bool local = page.collection == overlay::Collection::Downloaded;
+        const bool streaming = streamPlayback && !local;
+        if (streaming && serviceVersion < 5) {
+            status(tr("Install updated sys-tune and reboot for streaming", "Instala sys-tune actualizado y reinicia para streaming")); return;
+        }
         try {
             auto protectedFiles = protectedQueue();
             auto tracks = page.items;
             const auto expected = generation;
-            start([this, tracks, selected, expected, protectedFiles = std::move(protectedFiles)](auto api) mutable {
-                std::vector<std::string> paths; downloading = tracks.size();
-                for (const auto& track : tracks) { paths.push_back(overlay::cacheTrack(*api, track, protectedFiles)); ++downloaded; }
+            const bool started = start([this, tracks, selected, expected, local, streaming, protectedFiles = std::move(protectedFiles)](auto api) mutable {
+                std::vector<std::string> paths;
+                if (!local && !streaming) downloading = tracks.size();
+                for (const auto& track : tracks) {
+                    paths.push_back(local ? overlay::downloadedTrack(*api, track)
+                        : streaming ? overlay::prepareStream(*api, track) : overlay::cacheTrack(*api, track, protectedFiles));
+                    if (!local && !streaming) ++downloaded;
+                }
                 // Change the live queue only after every download has completed successfully.
-                return [this, paths = std::move(paths), selected, expected] {
+                return [this, paths = std::move(paths), selected, expected, streaming] {
                     if (generation != expected) return;
                     check(tunePause()); check(tuneClearQueue()); check(tuneSetShuffleMode(TuneShuffleMode_Off)); check(tuneSetRepeatMode(TuneRepeatMode_Off));
                     for (const auto& path : paths) check(tuneEnqueue(servicePath(path).c_str(), TuneEnqueueType_Back));
                     check(tuneSelect(selected)); check(tunePlay());
-                    status(tr("Playing cached page (up to 10 songs)", "Reproduciendo página guardada (hasta 10 canciones)")); nextPoll = {};
+                    status(streaming ? tr("Streaming page (up to 10 songs)", "Reproduciendo página en streaming (hasta 10 canciones)")
+                        : tr("Playing downloaded page (up to 10 songs)", "Reproduciendo página descargada (hasta 10 canciones)")); nextPoll = {};
                 };
-            });
-            status(tr("Downloading page… keep overlay open", "Descargando página… mantén abierto el overlay"));
+            }, !local && !streaming);
+            if (started) status(local ? tr("Opening downloaded songs…", "Abriendo canciones descargadas…")
+                : streaming ? tr("Preparing stream…", "Preparando streaming…")
+                : tr("Downloading page… keep overlay open", "Descargando página… mantén abierto el overlay"));
         } catch (const std::exception& error) { status(error.what()); }
     }
     void transport(int action) {
@@ -141,7 +160,11 @@ class PlayerGui : public tsl::Gui {
             if (action == 0) check(tunePrev());
             else if (action == 1) { bool state = false; check(tuneGetStatus(&state)); check(state ? tunePause() : tunePlay()); }
             else if (action == 2) check(tuneNext());
-            else { check(tunePause()); check(tuneClearQueue()); }
+            else {
+                // A pending page download must not restart playback after Stop.
+                if (busy()) { ++generation; activeApi->cancel(); }
+                check(tunePause()); check(tuneClearQueue());
+            }
             nextPoll = {};
         } catch (const std::exception& error) { connected = false; tuneExit(); status(error.what()); }
     }
@@ -162,18 +185,25 @@ class PlayerGui : public tsl::Gui {
             renderer->drawString(current.title.empty() ? tr("Nothing playing", "Sin reproducción") : current.title, false, x + 8, y + 163, 21, white, w - 16);
             renderer->drawString(current.artist, false, x + 8, y + 188, 17, muted, w - 16);
             renderer->drawRect(x + 8, y + 204, w - 16, 4, tsl::Color{4,4,5,15});
-            const float progress = stats.total_frames ? std::min(1.0f, static_cast<float>(stats.current_frame) / stats.total_frames) : 0;
+            const auto totalFrames = stats.total_frames ? static_cast<uint64_t>(stats.total_frames)
+                : static_cast<uint64_t>(current.duration) * stats.sample_rate;
+            const float progress = totalFrames ? std::min(1.0f, static_cast<float>(stats.current_frame) / totalFrames) : 0;
             renderer->drawRect(x + 8, y + 204, static_cast<s32>((w - 16) * progress), 4, purple);
-            renderer->drawString(overlay::elapsed(stats.current_frame, stats.sample_rate) + " / " + overlay::elapsed(stats.total_frames, stats.sample_rate) + (playing ? "   ▶" : "   Ⅱ"), false, x + 8, y + 232, 16, muted, w - 16);
+            renderer->drawString(overlay::elapsed(stats.current_frame, stats.sample_rate) + " / " + overlay::elapsed(totalFrames, stats.sample_rate) + (playing ? "   ▶" : "   Ⅱ"), false, x + 8, y + 232, 16, muted, w - 16);
         }), 242);
         add(tr("Previous     Play / Pause     Next", "Anterior     Reproducir / Pausa     Siguiente"), [this] { transport(1); }, "L / A / R");
+        add(tr("Stop and clear queue", "Detener y vaciar cola"), [this] { transport(3); });
+        add(tr("Playback mode", "Modo de reproducción"), [this] {
+            if (busy()) return;
+            streamPlayback = !streamPlayback; rebuild(2);
+        }, streamPlayback ? tr("Streaming", "Streaming") : tr("Download page", "Descargar página"));
         notice = new tsl::elm::ListItem(message.empty() ? tr("Ready", "Listo") : message);
         list->addItem(notice);
         if (home) {
             add(tr("Favorites", "Favoritos"), [this] { load({overlay::Collection::Favorites, "", tr("Favorites", "Favoritos")}, false); });
             add(tr("Albums", "Álbumes"), [this] { load({overlay::Collection::Albums, "", tr("Albums", "Álbumes")}, false); });
             add(tr("Artists", "Artistas"), [this] { load({overlay::Collection::Artists, "", tr("Artists", "Artistas")}, false); });
-            add(tr("Stop and clear queue", "Detener y vaciar cola"), [this] { transport(3); });
+            add(tr("Play downloaded songs", "Reproducir canciones descargadas"), [this] { load({overlay::Collection::Downloaded, "", tr("Downloaded songs", "Canciones descargadas")}, false); });
         } else {
             list->addItem(new tsl::elm::CategoryHeader(page.title));
             for (size_t i = 0; i < page.items.size(); ++i) {
@@ -183,8 +213,8 @@ class PlayerGui : public tsl::Gui {
                     else load({entry.kind == EntryKind::Artist ? overlay::Collection::ArtistAlbums : overlay::Collection::AlbumSongs, entry.id, entry.title, entry.coverArt}, true);
                 }, entry.kind == EntryKind::Song ? "▶" : "›");
             }
-            if (page.offset) add(tr("Previous page", "Página anterior"), [this] { auto target = page; target.offset -= overlay::PageSize; target.focus = 1; load(target, false); }, "‹");
-            if (page.more) add(tr("Next page", "Página siguiente"), [this] { auto target = page; target.offset += overlay::PageSize; target.focus = 1; load(target, false); }, "›");
+            if (page.offset) add(tr("Previous page", "Página anterior"), [this] { auto target = page; target.offset -= overlay::PageSize; target.focus = FirstContentRow; load(target, false); }, "‹");
+            if (page.more) add(tr("Next page", "Página siguiente"), [this] { auto target = page; target.offset += overlay::PageSize; target.focus = FirstContentRow; load(target, false); }, "›");
             add(tr("Refresh", "Actualizar"), [this] { load(page, false); });
         }
         restoreIndex = std::min(focus, rows.size() - 1); focusDelay = 2; restoreFocus();
@@ -228,6 +258,12 @@ public:
                 const auto mounted = mountedPath(path);
                 if (currentPath != mounted) {
                     currentPath = mounted; current = overlay::readMetadata(mounted); artwork.clear(); requestedArt.clear();
+                    if (isStreamTrack(path)) {
+                        try {
+                            auto config = loadLoginConfig();
+                            if (config) { Api api(config.get()); current = loadStreamTrack(mounted.c_str(), api); }
+                        } catch (...) {}
+                    }
                     if (current.title.empty()) current.title = tr("sys-tune track", "Canción de sys-tune");
                 }
             }

@@ -5,11 +5,12 @@
 #include <limits>
 
 namespace overlay {
-// getStarred2 has no pagination. Consume the document without building a DOM
-// or retaining songs outside this page (including the unused albums/artists).
-class FavoritesParser : public nlohmann::json_sax<nlohmann::json> {
+// Consume library documents without building a DOM or retaining other pages.
+class LibraryPageParser : public nlohmann::json_sax<nlohmann::json> {
     struct Frame { std::string name, key; bool array; };
     std::vector<Frame> stack;
+    std::vector<std::string> entryPath;
+    EntryKind kind;
     size_t offset, limit, seen = 0;
     Entry song;
     bool hasId = false, hasTitle = false, body = false, ok = false;
@@ -20,14 +21,18 @@ class FavoritesParser : public nlohmann::json_sax<nlohmann::json> {
         for (auto name : names) if (stack[i++].name != name) return false;
         return true;
     }
-    bool entry() const { return at({"", "subsonic-response", "starred2", "song", "#"}); }
+    bool entry() const {
+        if (stack.size() != entryPath.size() || stack.back().array) return false;
+        for (size_t i = 0; i < stack.size(); ++i) if (stack[i].name != entryPath[i]) return false;
+        return true;
+    }
     bool retain() const { return seen >= offset && items.size() < limit; }
     bool begin(bool array) {
         if (stack.size() >= 32) return false;
         auto name = stack.empty() ? "" : stack.back().array ? "#" : stack.back().key;
         stack.push_back({name, "", array});
         if (!array && at({"", "subsonic-response"})) body = true;
-        if (!array && entry()) { song = {}; hasId = hasTitle = false; }
+        if (!array && entry()) { song = {}; song.kind = kind; hasId = hasTitle = false; }
         return true;
     }
     bool number(long long value) {
@@ -38,7 +43,8 @@ class FavoritesParser : public nlohmann::json_sax<nlohmann::json> {
 public:
     std::vector<Entry> items;
     bool more = false;
-    FavoritesParser(size_t offset, size_t limit) : offset(offset), limit(limit) {}
+    LibraryPageParser(std::vector<std::string> path, EntryKind kind, size_t offset, size_t limit)
+        : entryPath(std::move(path)), kind(kind), offset(offset), limit(limit) {}
     bool null() override { return true; }
     bool boolean(bool) override { return true; }
     bool number_integer(number_integer_t value) override { return number(value); }
@@ -52,7 +58,7 @@ public:
         if (!entry() || !retain()) return true;
         const auto& key = stack.back().key;
         if (key == "id") { song.id = value; hasId = true; }
-        else if (key == "title") { song.title = value; hasTitle = true; }
+        else if (key == (kind == EntryKind::Song ? "title" : "name")) { song.title = value; hasTitle = true; }
         else if (key == "artist") song.artist = value;
         else if (key == "coverArt") song.coverArt = value;
         return true;
@@ -77,8 +83,8 @@ public:
         if (!ok) throw ApiError("subsonic", std::to_string(errorCode));
     }
 };
-inline std::vector<Entry> readFavorites(FILE* file, size_t offset, size_t count, bool& more) {
-    FavoritesParser parser(offset, count);
+inline std::vector<Entry> readLibraryPage(FILE* file, std::vector<std::string> path, EntryKind kind, size_t offset, size_t count, bool& more) {
+    LibraryPageParser parser(std::move(path), kind, offset, count);
     if (!nlohmann::json::sax_parse(file, &parser)) throw ApiError("invalid_response");
     parser.validate(); more = parser.more;
     return std::move(parser.items);

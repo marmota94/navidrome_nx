@@ -10,6 +10,7 @@
 #include "resamplers/SDL_audioEX.h"
 
 #include <cstring>
+#include <atomic>
 #include <nxExt.h>
 
 namespace tune::impl {
@@ -224,7 +225,7 @@ namespace tune::impl {
 
         RepeatMode g_repeat   = RepeatMode::All;
         ShuffleMode g_shuffle = ShuffleMode::Off;
-        PlayerStatus g_status = PlayerStatus::FetchNext;
+        std::atomic<PlayerStatus> g_status{PlayerStatus::FetchNext};
         Source *g_source = nullptr;
 
         float g_title_volume = 1.f;
@@ -241,12 +242,14 @@ namespace tune::impl {
         alignas(0x1000) s16 AudioMemoryPool[AUDIO_BUFFER_COUNT][(AUDIO_BUFFER_SIZE + 0xFFF) & ~0xFFF];
         static_assert((sizeof(AudioMemoryPool[0]) % 0x2000) == 0, "Audio Memory pool needs to be page aligned!");
 
-        bool g_should_pause      = false;
-        bool g_should_run        = true;
+        std::atomic<bool> g_should_pause{false};
+        std::atomic<bool> g_should_run{true};
+        std::atomic<u64> g_stream_generation{0};
+        thread_local u64 g_play_generation = 0;
 
         Result PlayTrack(const char* path) {
             /* Open file and allocate */
-            auto source = OpenFile(path);
+            auto source = OpenFile(path, [] { return g_stream_generation.load() != g_play_generation; });
             R_UNLESS(source != nullptr, tune::FileOpenFailure);
             R_UNLESS(source->IsOpen(), tune::FileOpenFailure);
             R_UNLESS(source->SetupResampler(audoutGetChannelCount(), audoutGetSampleRate()), tune::VoiceInitFailure);
@@ -257,7 +260,10 @@ namespace tune::impl {
                 R_TRY(audoutStartAudioOut());
             }
 
-            g_source = source.get();
+            { std::scoped_lock lock(g_mutex); g_source = source.get(); }
+            struct ClearCurrentSource {
+                ~ClearCurrentSource() { std::scoped_lock lock(g_mutex); g_source = nullptr; }
+            } clearCurrentSource;
 
             // for the first buffer, use very small buffer sizes to reduce latency between songs.
             int first = 1;
@@ -301,14 +307,12 @@ namespace tune::impl {
                 }
 
                 if (error || source->Done()) {
-                    if (g_repeat != RepeatMode::One) {
+                    if (g_status == PlayerStatus::Playing && g_stream_generation.load() == g_play_generation && g_repeat != RepeatMode::One) {
                         Next();
                     }
                     break;
                 }
             }
-
-            g_source = nullptr;
 
             return 0;
         }
@@ -340,6 +344,7 @@ namespace tune::impl {
     }
 
     void Exit() {
+        ++g_stream_generation;
         g_should_run = false;
     }
 
@@ -391,7 +396,7 @@ namespace tune::impl {
 
         /* Run as long as we aren't stopped and no error has been encountered. */
         while (g_should_run) {
-            g_current.Reset();
+            char play_path[PATH_SIZE_MAX]{};
             {
                 std::scoped_lock lk(g_mutex);
 
@@ -403,6 +408,9 @@ namespace tune::impl {
                     continue;
                 } else {
                     g_current = g_playlist.Get(g_queue_position, g_shuffle);
+                    std::snprintf(play_path, sizeof(play_path), "%s", g_playlist.GetPath(g_current));
+                    g_play_generation = g_stream_generation.load();
+                    g_status = PlayerStatus::Playing;
                 }
             }
 
@@ -412,12 +420,11 @@ namespace tune::impl {
                 continue;
             }
 
-            g_status = PlayerStatus::Playing;
             /* Only play if playing and we have a track queued. */
-            Result rc = PlayTrack(g_playlist.GetPath(g_current));
+            Result rc = PlayTrack(play_path);
 
             /* Log error. */
-            if (R_FAILED(rc)) {
+            if (R_FAILED(rc) && g_play_generation == g_stream_generation.load()) {
                 /* Remove track if something went wrong. */
                 Remove(g_queue_position);
             }
@@ -503,6 +510,7 @@ namespace tune::impl {
         {
             std::scoped_lock lk(g_mutex);
 
+            if (!g_playlist.Size()) return;
             if (g_queue_position < g_playlist.Size() - 1) {
                 g_queue_position++;
             } else {
@@ -510,23 +518,26 @@ namespace tune::impl {
                 if (g_repeat == RepeatMode::Off)
                     pause = true;
             }
+            ++g_stream_generation;
+            g_status = PlayerStatus::FetchNext;
+            g_should_pause = pause;
         }
-        g_status     = PlayerStatus::FetchNext;
-        g_should_pause = pause;
     }
 
     void Prev() {
         {
             std::scoped_lock lk(g_mutex);
 
+            if (!g_playlist.Size()) return;
             if (g_queue_position > 0) {
                 g_queue_position--;
             } else {
                 g_queue_position = g_playlist.Size() - 1;
             }
+            ++g_stream_generation;
+            g_status = PlayerStatus::FetchNext;
+            g_should_pause = false;
         }
-        g_status     = PlayerStatus::FetchNext;
-        g_should_pause = false;
     }
 
     float GetVolume() {
@@ -602,12 +613,11 @@ namespace tune::impl {
     }
 
     Result GetCurrentQueueItem(CurrentStats *out, char *buffer, size_t buffer_size) {
+        std::scoped_lock lock(g_mutex);
         R_UNLESS(g_source != nullptr, tune::NotPlaying);
         R_UNLESS(g_source->IsOpen(), tune::NotPlaying);
 
         {
-            std::scoped_lock lk(g_mutex);
-
             const auto path = g_playlist.GetPath(g_current);
             R_UNLESS(path, tune::NotPlaying);
 
@@ -630,8 +640,9 @@ namespace tune::impl {
 
             g_playlist.Clear();
             g_queue_position = 0;
+            ++g_stream_generation;
+            g_status = PlayerStatus::FetchNext;
         }
-        g_status = PlayerStatus::FetchNext;
     }
 
     // currently unused (and untested).
@@ -657,17 +668,26 @@ namespace tune::impl {
             }
 
             g_queue_position = std::min(index, size - 1);
+            ++g_stream_generation;
+            g_status = PlayerStatus::FetchNext;
+            g_should_pause = false;
         }
-        g_status     = PlayerStatus::FetchNext;
-        g_should_pause = false;
     }
 
     void Seek(u32 position) {
+        std::scoped_lock lock(g_mutex);
         if (g_source != nullptr && g_source->IsOpen())
             g_source->Seek(position);
     }
 
     Result Enqueue(const char *buffer, size_t buffer_length, EnqueueType type) {
+        // IPC sends a byte span, excluding the terminator. Never pass it to
+        // filesystem or stream-path routines until it is bounded and terminated.
+        if (!buffer_length || buffer_length >= PATH_SIZE_MAX || std::memchr(buffer, '\0', buffer_length))
+            return tune::InvalidPath;
+        char path[PATH_SIZE_MAX];
+        std::memcpy(path, buffer, buffer_length); path[buffer_length] = '\0';
+        buffer = path;
         if (GetSourceType(buffer) == SourceType::NONE)
             return tune::InvalidPath;
 
@@ -708,6 +728,8 @@ namespace tune::impl {
             g_queue_position--;
         }
 
+        if (fetch_new)
+            ++g_stream_generation;
         if (fetch_new)
             g_status = PlayerStatus::FetchNext;
 

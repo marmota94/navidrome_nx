@@ -10,7 +10,7 @@ FROM toolchain AS overlay-build
 COPY . .
 RUN make -C overlay -j4
 RUN make -C vendor/sys-tune/sys-tune/nxExt -j4 && \
-    make -C vendor/sys-tune/sys-tune -j4 API_VERSION=4 WANT_MP3=1 WANT_FLAC=1 WANT_WAV=1
+    make -C vendor/sys-tune/sys-tune -j4 API_VERSION=5 WANT_MP3=1 WANT_FLAC=1 WANT_WAV=1
 RUN mkdir -p /package/switch/.overlays /package/atmosphere/contents/4200000000000000/flags /package/licenses && \
     cp overlay/NavidromeNX.ovl /package/switch/.overlays/ && \
     cp vendor/sys-tune/sys-tune/sys-tune.nsp /package/atmosphere/contents/4200000000000000/exefs.nsp && \

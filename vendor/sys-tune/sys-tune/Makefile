@@ -41,7 +41,7 @@ TARGET		:=	$(notdir $(CURDIR))
 BUILD		:=	build
 SOURCES		:=	source source/impl ../common/minIni ../common/sdmc ../common/config ../common/pm ../common/aud source/impl/resamplers
 DATA		:=	data
-INCLUDES	:=	../ipc ../common
+INCLUDES	:=	../ipc ../common ../../../src
 
 WANT_FLAGS	:=
 
@@ -68,12 +68,12 @@ CFLAGS	:=	-flto=auto -g -Wall -O2 -ffunction-sections \
 CFLAGS	+=	$(INCLUDE) -DTUNE_API_VERSION=$(API_VERSION) -DNDEBUG=1 \
 			$(WANT_FLAGS)
 
-CXXFLAGS	:= $(CFLAGS) -fno-rtti -fno-exceptions -std=gnu++23
+CXXFLAGS	:= $(CFLAGS) -fno-rtti -std=gnu++23
 
 ASFLAGS	:=	-g $(ARCH)
 LDFLAGS	=	-specs=$(DEVKITPRO)/libnx/switch.specs -g $(ARCH) -Wl,-Map,$(notdir $*.map)
 
-LIBS	:= -lnx -lnxExt
+LIBS	:= -ljansson -lcurl -lminizip -lz -lmbedtls -lmbedx509 -lmbedcrypto -lnx -lnxExt
 
 #---------------------------------------------------------------------------------
 # list of directories containing libraries, this must be the top level containing

@@ -2,6 +2,7 @@
 set -euo pipefail
 g++ -std=c++17 -Wall -Wextra -Werror -Isrc tests/api_test.cpp -lcurl -ljansson -lmbedcrypto -o /tmp/api_test
 g++ -std=c++17 -Wall -Wextra -Werror -Isrc tests/overlay_test.cpp -lcurl -ljansson -lmbedcrypto -o /tmp/overlay_test
+g++ -std=c++17 -Wall -Wextra -Werror -Isrc tests/http_audio_stream_test.cpp -lcurl -ljansson -lmbedcrypto -pthread -o /tmp/http_audio_stream_test
 python3 tests/run.py
 g++ -std=c++17 -Isrc -isystem vendor/borealis/library/lib/extern/nanovg-deko3d/include tests/artwork_test.cpp -o /tmp/artwork_test
 /tmp/artwork_test
@@ -28,7 +29,7 @@ actual = subprocess.check_output(['zbarimg', '--quiet', '--raw', '/tmp/pairing-q
 assert actual == 'http://192.168.1.91:8080/#0123456789abcdef0123456789abcdef'
 print('QR scan round trip passed')
 PY
-g++ -std=c++17 -Wall -Wextra -Werror -Isrc tests/login_test.cpp -ljansson -o /tmp/login_test
+g++ -std=c++17 -Wall -Wextra -Werror -Isrc tests/login_test.cpp -ljansson -lcurl -o /tmp/login_test
 /tmp/login_test
 g++ -std=c++17 -isystem vendor/borealis/library/lib/extern/nanovg-deko3d/include tests/font_test.cpp -o /tmp/font_test
 /tmp/font_test

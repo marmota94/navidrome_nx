@@ -57,9 +57,6 @@ public:
             nvgFillPaint(vg, nvgRadialGradient(vg, cx - bubble.radius * 0.2f, cy - bubble.radius * 0.25f,
                 bubble.radius * 0.08f, bubble.radius * 1.25f, color, transparent));
             nvgFill(vg);
-            nvgStrokeWidth(vg, 1);
-            nvgStrokeColor(vg, nvgRGBA(218, 184, 255, 5));
-            nvgStroke(vg);
         }
         if (preferences.background != 4 && preferences.backgroundStyle == 1) {
             constexpr int segments = 64;

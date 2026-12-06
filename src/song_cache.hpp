@@ -2,6 +2,7 @@
 #include "api.hpp"
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <fcntl.h>
 #include <unistd.h>
 #include <utime.h>
@@ -45,8 +46,30 @@ public:
         ::utime(file.c_str(), nullptr);
         return bytes;
     }
+    // Path of a cached song, or empty when it is missing; lets playback read the file instead of loading it whole.
+    std::string find(const Api& api, const std::string& id) const {
+        const auto file = path(api, id);
+        std::error_code error;
+        const auto size = std::filesystem::file_size(file, error);
+        if (error) return {};
+        if (!size || size > ByteLimit) { std::filesystem::remove(file, error); return {}; }
+        ::utime(file.c_str(), nullptr);
+        return file.string();
+    }
     void save(const Api& api, const std::string& id, const std::vector<char>& bytes) const {
-        if (bytes.empty() || bytes.size() > ByteLimit) throw std::runtime_error("cache_size");
+        save(api, id, bytes.size(), [&bytes](int fd) {
+            for (size_t offset = 0; offset < bytes.size();) {
+                const auto count = ::write(fd, bytes.data() + offset, bytes.size() - offset);
+                if (count < 0 && errno == EINTR) continue;
+                if (count <= 0) return false;
+                offset += count;
+            }
+            return true;
+        });
+    }
+    // `write` stores exactly `size` bytes to the descriptor.
+    void save(const Api& api, const std::string& id, size_t size, const std::function<bool(int)>& write) const {
+        if (!size || size > ByteLimit) throw std::runtime_error("cache_size");
         std::filesystem::create_directories(root);
         const auto file = path(api, id);
         if (std::filesystem::exists(file)) { ::utime(file.c_str(), nullptr); trim(MaxSongs); return; }
@@ -54,13 +77,7 @@ public:
         const auto temp = file.string() + ".tmp";
         const int fd = ::open(temp.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
         if (fd < 0) throw std::runtime_error("cache_write");
-        bool ok = true;
-        for (size_t offset = 0; offset < bytes.size();) {
-            const auto count = ::write(fd, bytes.data() + offset, bytes.size() - offset);
-            if (count < 0 && errno == EINTR) continue;
-            if (count <= 0) { ok = false; break; }
-            offset += count;
-        }
+        bool ok = write(fd);
         if (::fsync(fd)) ok = false;
         if (::close(fd)) ok = false;
         if (!ok || ::rename(temp.c_str(), file.c_str())) {

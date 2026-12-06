@@ -9,12 +9,39 @@
 #include "lyrics_navigation.hpp"
 
 class LyricsPane : public brls::View, public LyricsNavigation {
+    // Line breaks and row heights per lyric line, measured lazily at the largest bold size.
+    struct LineLayout { float rowHeight = 0; std::vector<std::pair<size_t, size_t>> rows; };
+    std::vector<LineLayout> layout;
+    int layoutSize = 0;
+    float layoutWidth = 0;
+    const LineLayout& lineLayout(NVGcontext* vg, size_t index, float textWidth) {
+        if (layoutSize != textSize || layoutWidth != textWidth || layout.size() != lyrics.lines.size()) {
+            layout.assign(lyrics.lines.size(), {});
+            layoutSize = textSize; layoutWidth = textWidth;
+        }
+        auto& line = layout[index];
+        if (line.rowHeight > 0) return line;
+        const auto& text = lyrics.lines[index].text;
+        float bounds[4];
+        nvgTextBoxBounds(vg, 0, 0, textWidth, text.empty() ? " " : text.c_str(), nullptr, bounds);
+        line.rowHeight = std::max(64.0f, bounds[3] - bounds[1] + 28);
+        NVGtextRow rows[2]; const char* next = text.c_str();
+        while (*next) {
+            const int count = nvgTextBreakLines(vg, next, nullptr, textWidth, rows, 2);
+            if (!count) break;
+            for (int row = 0; row < count; ++row)
+                line.rows.push_back({rows[row].start - text.c_str(), rows[row].end - text.c_str()});
+            next = rows[count - 1].next;
+        }
+        return line;
+    }
 public:
     SongLyrics lyrics;
     int textSize = 26;
     std::string message;
     LyricEmphasis emphasis;
 
+    void invalidateLayout() { layout.clear(); }
     LyricsPane() {
         setFocusable(false);
         setHideHighlightBackground(true);
@@ -45,36 +72,32 @@ public:
             const int regular = brls::Application::getFont(brls::FONT_REGULAR), bold = brls::Application::getFont("lyrics-bold");
             const float maxSize = textSize * 1.08f, textWidth = width - 56;
             float top = y + 12;
+            float lineHeight;
+            nvgFontFaceId(vg, bold); nvgFontSize(vg, maxSize);
+            nvgTextMetrics(vg, nullptr, nullptr, &lineHeight);
             for (size_t i = static_cast<size_t>(std::max(0, selected - 2)); i < lyrics.lines.size() && top < y + height; ++i) {
                 const auto& text = lyrics.lines[i].text;
                 const float weight = emphasis.amount(static_cast<int>(i), seconds);
+                // Wrap at the largest bold size so growing text keeps its line breaks.
                 nvgFontFaceId(vg, bold); nvgFontSize(vg, maxSize);
-                float bounds[4], lineHeight;
-                nvgTextMetrics(vg, nullptr, nullptr, &lineHeight);
-                nvgTextBoxBounds(vg, 0, 0, textWidth, text.empty() ? " " : text.c_str(), nullptr, bounds);
-                const float rowHeight = std::max(64.0f, bounds[3] - bounds[1] + 28);
+                const auto& line = lineLayout(vg, i, textWidth);
+                const float rowHeight = line.rowHeight;
                 if (weight > 0 || (!follow && static_cast<int>(i) == selected)) {
                     nvgBeginPath(vg); nvgRoundedRect(vg, x + 8, top, width - 24, rowHeight - 6, 14);
                     nvgFillColor(vg, nvgRGBA(116, 89, 193, static_cast<unsigned char>(20 + weight * 30))); nvgFill(vg);
                 }
-                NVGtextRow rows[2]; const char* next = text.c_str(); int count;
                 float textY = top + 12 + (maxSize - textSize * (1 + 0.08f * weight)) / 2;
-                while (*next) {
-                    // Wrap at the largest bold size so growing text keeps its line breaks.
-                    nvgFontFaceId(vg, bold); nvgFontSize(vg, maxSize);
-                    count = nvgTextBreakLines(vg, next, nullptr, textWidth, rows, 2);
-                    if (!count) break;
-                    for (int row = 0; row < count; ++row) {
-                        nvgFontSize(vg, textSize * (1 + 0.08f * weight));
-                        nvgFontFaceId(vg, regular);
-                        nvgFillColor(vg, nvgRGBA(185, 187, 213, static_cast<unsigned char>(255 * (1 - weight))));
-                        nvgText(vg, x + (width - 8) / 2, textY, rows[row].start, rows[row].end);
-                        nvgFontFaceId(vg, bold);
-                        nvgFillColor(vg, nvgRGBA(255, 255, 255, static_cast<unsigned char>(255 * weight)));
-                        nvgText(vg, x + (width - 8) / 2, textY, rows[row].start, rows[row].end);
-                        textY += lineHeight * 1.3f;
-                    }
-                    next = rows[count - 1].next;
+                for (const auto& row : line.rows) {
+                    const char* start = text.c_str() + row.first;
+                    const char* end = text.c_str() + row.second;
+                    nvgFontSize(vg, textSize * (1 + 0.08f * weight));
+                    nvgFontFaceId(vg, regular);
+                    nvgFillColor(vg, nvgRGBA(185, 187, 213, static_cast<unsigned char>(255 * (1 - weight))));
+                    nvgText(vg, x + (width - 8) / 2, textY, start, end);
+                    nvgFontFaceId(vg, bold);
+                    nvgFillColor(vg, nvgRGBA(255, 255, 255, static_cast<unsigned char>(255 * weight)));
+                    nvgText(vg, x + (width - 8) / 2, textY, start, end);
+                    textY += lineHeight * 1.3f;
                 }
                 top += rowHeight;
             }
@@ -217,12 +240,12 @@ public:
         sourceInfo->setText((details.empty() ? brls::getStr("app/audio_source_unknown") : brls::getStr("app/audio_source", details))
             + "\n" + brls::getStr("app/playback_mp3", StreamBitRate));
         artist->setText(track.artist.empty() ? brls::getStr("app/unknown_artist") : track.artist);
-        setManual(false); pane->lyrics = {}; pane->reset(false); pane->emphasis = {};
+        setManual(false); pane->lyrics = {}; pane->invalidateLayout(); pane->reset(false); pane->emphasis = {};
         pane->message = brls::getStr("app/loading_lyrics");
         subtitle->setText(brls::getStr("app/loading_lyrics"));
     }
     void setLyrics(SongLyrics lyrics, const std::string& error = "") {
-        setManual(false); pane->lyrics = std::move(lyrics); pane->reset(pane->lyrics.synced); pane->emphasis = {};
+        setManual(false); pane->lyrics = std::move(lyrics); pane->invalidateLayout(); pane->reset(pane->lyrics.synced); pane->emphasis = {};
         pane->message = error.empty() ? brls::getStr("app/no_lyrics") : error;
         subtitle->setText(pane->lyrics.empty() ? pane->message : brls::getStr(pane->lyrics.synced ? "app/synced_lyrics" : "app/plain_lyrics"));
     }

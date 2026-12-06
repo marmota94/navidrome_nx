@@ -2,6 +2,7 @@
 #include <array>
 #include <algorithm>
 #include <functional>
+#include <optional>
 #include "api.hpp"
 
 constexpr size_t HomeRowLimit = 12;
@@ -11,7 +12,9 @@ struct HomeSection {
     bool unavailable = false;
 };
 using HomeSections = std::array<HomeSection, 5>;
-inline HomeSections fetchHome(Api& api, const std::function<std::string()>& salt) {
+struct Starred { std::vector<Entry> albums, songs; };
+// `starred` receives the full getStarred2 result so Favorites can reuse it.
+inline HomeSections fetchHome(Api& api, const std::function<std::string()>& salt, std::optional<Starred>* starred = nullptr) {
     HomeSections rows{{{"app/most_played", {}}, {"app/home_favorites", {}},
         {"app/play_again", {}}, {"app/discover", {}}, {"app/random_songs", {}}}};
     const char* albumTypes[] = {"frequent", "", "recent", "random", ""};
@@ -20,6 +23,7 @@ inline HomeSections fetchHome(Api& api, const std::function<std::string()>& salt
             if (i == 1) {
                 auto body = Api::response(api.request("getStarred2", {}, salt()));
                 rows[i].entries = Api::entries(body.get(), "starred2", "song");
+                if (starred) *starred = Starred{Api::entries(body.get(), "starred2", "album"), rows[i].entries};
             } else if (i == 4) {
                 auto body = Api::response(api.request("getRandomSongs", {{"size", std::to_string(HomeRowLimit)}}, salt()));
                 rows[i].entries = Api::entries(body.get(), "randomSongs", "song");

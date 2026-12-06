@@ -5,7 +5,10 @@
 #include <atomic>
 #include <cstdio>
 #include <algorithm>
+#include <array>
+#include <functional>
 #include <memory>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -40,11 +43,24 @@ struct Transfer {
     FILE* file = nullptr;
     size_t written = 0;
     bool allocationFailed = false;
+    // Receives the body instead of `bytes`; returning false aborts the transfer.
+    std::function<bool(const char*, size_t)> sink = nullptr;
+    const std::atomic<bool>* apiCancelled = nullptr;
+    const std::atomic<bool>* cancelled = nullptr;
+    static int progress(void* context, curl_off_t, curl_off_t, curl_off_t, curl_off_t) {
+        const auto& out = *static_cast<const Transfer*>(context);
+        return out.apiCancelled->load() || (out.cancelled && out.cancelled->load()) ? 1 : 0;
+    }
     static size_t write(char* data, size_t size, size_t count, void* context) {
         auto& out = *static_cast<Transfer*>(context);
         if (size && count > (out.limit - out.written) / size) {
             out.overflow = true;
             return 0;
+        }
+        if (out.sink) {
+            if (!out.sink(data, size * count)) return 0;
+            out.written += size * count;
+            return size * count;
         }
         if (out.file) {
             const auto bytes = std::fwrite(data, 1, size * count, out.file);
@@ -61,8 +77,60 @@ struct Transfer {
 class Api {
     std::string server, username, password;
     std::atomic<bool> cancelled{false};
-    static int progress(void* context, curl_off_t, curl_off_t, curl_off_t, curl_off_t) {
-        return static_cast<const Api*>(context)->cancelled.load() ? 1 : 0;
+    // Requests run on several threads; sharing the connection cache and TLS sessions
+    // lets each one skip the TCP connect and mbedTLS handshake.
+    std::unique_ptr<CURLSH, decltype(&curl_share_cleanup)> share{curl_share_init(), curl_share_cleanup};
+    std::array<std::mutex, CURL_LOCK_DATA_LAST> locks;
+    static void lock(CURL*, curl_lock_data data, curl_lock_access, void* context) {
+        static_cast<Api*>(context)->locks[data].lock();
+    }
+    static void unlock(CURL*, curl_lock_data data, void* context) {
+        static_cast<Api*>(context)->locks[data].unlock();
+    }
+    static CURL* escaper() {
+#if LIBCURL_VERSION_NUM >= 0x075200
+        return nullptr; // The handle argument is ignored since 7.82.0.
+#else
+        thread_local std::unique_ptr<CURL, decltype(&curl_easy_cleanup)> handle(curl_easy_init(), curl_easy_cleanup);
+        if (!handle) throw ApiError("http_client");
+        return handle.get();
+#endif
+    }
+    void perform(const std::string& endpoint, const std::vector<std::pair<std::string, std::string>>& params,
+        const std::string& salt, Transfer& output) const {
+        const auto url = authenticatedUrl(endpoint, params, salt);
+        std::unique_ptr<CURL, decltype(&curl_easy_cleanup)> curl(curl_easy_init(), curl_easy_cleanup);
+        if (!curl) throw ApiError("http_client");
+        output.apiCancelled = &cancelled;
+        curl_easy_setopt(curl.get(), CURLOPT_URL, url.c_str());
+#if LIBCURL_VERSION_NUM >= 0x075500
+        curl_easy_setopt(curl.get(), CURLOPT_PROTOCOLS_STR, "http,https");
+#else
+        curl_easy_setopt(curl.get(), CURLOPT_PROTOCOLS, CURLPROTO_HTTP | CURLPROTO_HTTPS);
+#endif
+        // Redirects are deliberately rejected so authentication tokens stay on this server.
+        curl_easy_setopt(curl.get(), CURLOPT_CONNECTTIMEOUT, 10L);
+        if (endpoint == "stream") {
+            // Playback reads while downloading, so a long track only fails when it stalls.
+            curl_easy_setopt(curl.get(), CURLOPT_LOW_SPEED_LIMIT, 1L);
+            curl_easy_setopt(curl.get(), CURLOPT_LOW_SPEED_TIME, 15L);
+        } else curl_easy_setopt(curl.get(), CURLOPT_TIMEOUT, 30L);
+        // Transfer::limit counts decoded bytes.
+        curl_easy_setopt(curl.get(), CURLOPT_ACCEPT_ENCODING, "");
+        if (share) curl_easy_setopt(curl.get(), CURLOPT_SHARE, share.get());
+        curl_easy_setopt(curl.get(), CURLOPT_NOSIGNAL, 1L);
+        curl_easy_setopt(curl.get(), CURLOPT_NOPROGRESS, 0L);
+        curl_easy_setopt(curl.get(), CURLOPT_XFERINFOFUNCTION, Transfer::progress);
+        curl_easy_setopt(curl.get(), CURLOPT_XFERINFODATA, &output);
+        curl_easy_setopt(curl.get(), CURLOPT_WRITEFUNCTION, Transfer::write);
+        curl_easy_setopt(curl.get(), CURLOPT_WRITEDATA, &output);
+        auto result = curl_easy_perform(curl.get());
+        if (output.overflow) throw ApiError("response_limit");
+        if (output.allocationFailed) throw ApiError("response_memory");
+        if (result != CURLE_OK) throw ApiError("network", curl_easy_strerror(result));
+        long status = 0;
+        curl_easy_getinfo(curl.get(), CURLINFO_RESPONSE_CODE, &status);
+        if (status != 200) throw ApiError("http_status", std::to_string(status));
     }
 public:
     void cancel() { cancelled.store(true); }
@@ -75,6 +143,13 @@ public:
             || server.find_first_of("?#\r\n") != std::string::npos || server.find('@') != std::string::npos
             || username.empty() || password.empty())
             throw ApiError("invalid_config");
+        if (share) {
+            curl_share_setopt(share.get(), CURLSHOPT_LOCKFUNC, lock);
+            curl_share_setopt(share.get(), CURLSHOPT_UNLOCKFUNC, unlock);
+            curl_share_setopt(share.get(), CURLSHOPT_USERDATA, this);
+            for (auto data : {CURL_LOCK_DATA_DNS, CURL_LOCK_DATA_SSL_SESSION, CURL_LOCK_DATA_CONNECT})
+                curl_share_setopt(share.get(), CURLSHOPT_SHARE, data);
+        }
     }
     static std::string encode(CURL* curl, const std::string& text) {
         char* encoded = curl_easy_escape(curl, text.c_str(), static_cast<int>(text.size()));
@@ -83,11 +158,10 @@ public:
         curl_free(encoded);
         return result;
     }
-    std::vector<char> request(const std::string& endpoint,
+    std::string authenticatedUrl(const std::string& endpoint,
         const std::vector<std::pair<std::string, std::string>>& params,
-        const std::string& salt, size_t limit = 4 * 1024 * 1024, FILE* file = nullptr) const {
-        std::unique_ptr<CURL, decltype(&curl_easy_cleanup)> curl(curl_easy_init(), curl_easy_cleanup);
-        if (!curl) throw ApiError("http_client");
+        const std::string& salt) const {
+        const auto curl = escaper();
         unsigned char digest[16];
         const auto input = password + salt;
         if (mbedtls_md5_ret(reinterpret_cast<const unsigned char*>(input.data()), input.size(), digest))
@@ -97,34 +171,27 @@ public:
             token += "0123456789abcdef"[byte >> 4];
             token += "0123456789abcdef"[byte & 15];
         }
-        auto url = server + "/rest/" + endpoint + ".view?u=" + encode(curl.get(), username)
-            + "&t=" + token + "&s=" + encode(curl.get(), salt) + "&v=1.16.1&c=NavidromeNX&f=json";
+        auto url = server + "/rest/" + endpoint + ".view?u=" + encode(curl, username)
+            + "&t=" + token + "&s=" + encode(curl, salt) + "&v=1.16.1&c=NavidromeNX&f=json";
         for (const auto& param : params)
-            url += "&" + encode(curl.get(), param.first) + "=" + encode(curl.get(), param.second);
+            url += "&" + encode(curl, param.first) + "=" + encode(curl, param.second);
+        return url;
+    }
+    std::vector<char> request(const std::string& endpoint,
+        const std::vector<std::pair<std::string, std::string>>& params,
+        const std::string& salt, size_t limit = 4 * 1024 * 1024, FILE* file = nullptr) const {
         Transfer output{{}, limit, false, file};
-        curl_easy_setopt(curl.get(), CURLOPT_URL, url.c_str());
-#if LIBCURL_VERSION_NUM >= 0x075500
-        curl_easy_setopt(curl.get(), CURLOPT_PROTOCOLS_STR, "http,https");
-#else
-        curl_easy_setopt(curl.get(), CURLOPT_PROTOCOLS, CURLPROTO_HTTP | CURLPROTO_HTTPS);
-#endif
-        // Redirects are deliberately rejected so authentication tokens stay on this server.
-        curl_easy_setopt(curl.get(), CURLOPT_CONNECTTIMEOUT, 10L);
-        curl_easy_setopt(curl.get(), CURLOPT_TIMEOUT, endpoint == "stream" ? 180L : 30L);
-        curl_easy_setopt(curl.get(), CURLOPT_NOSIGNAL, 1L);
-        curl_easy_setopt(curl.get(), CURLOPT_NOPROGRESS, 0L);
-        curl_easy_setopt(curl.get(), CURLOPT_XFERINFOFUNCTION, progress);
-        curl_easy_setopt(curl.get(), CURLOPT_XFERINFODATA, this);
-        curl_easy_setopt(curl.get(), CURLOPT_WRITEFUNCTION, Transfer::write);
-        curl_easy_setopt(curl.get(), CURLOPT_WRITEDATA, &output);
-        auto result = curl_easy_perform(curl.get());
-        if (output.overflow) throw ApiError("response_limit");
-        if (output.allocationFailed) throw ApiError("response_memory");
-        if (result != CURLE_OK) throw ApiError("network", curl_easy_strerror(result));
-        long status = 0;
-        curl_easy_getinfo(curl.get(), CURLINFO_RESPONSE_CODE, &status);
-        if (status != 200) throw ApiError("http_status", std::to_string(status));
+        perform(endpoint, params, salt, output);
         return std::move(output.bytes);
+    }
+    // Hands the body to `sink` as it arrives; setting `stop` aborts the transfer.
+    void download(const std::string& endpoint, const std::vector<std::pair<std::string, std::string>>& params,
+        const std::string& salt, size_t limit, std::function<bool(const char*, size_t)> sink,
+        const std::atomic<bool>* stop = nullptr) const {
+        Transfer output{{}, limit};
+        output.sink = std::move(sink);
+        output.cancelled = stop;
+        perform(endpoint, params, salt, output);
     }
     static Json response(const std::vector<char>& bytes) {
         auto root = jsonOwner(json_loadb(bytes.data(), bytes.size(), JSON_REJECT_DUPLICATES, nullptr));

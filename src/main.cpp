@@ -6,6 +6,8 @@
 #include <future>
 #include <functional>
 #include <map>
+#include <set>
+#include <utility>
 #include "api.hpp"
 #include "playback_clock.hpp"
 #include "music_surface.hpp"
@@ -20,6 +22,7 @@
 #include "audio_details.hpp"
 #include "catalog.hpp"
 #include "song_cache.hpp"
+#include "stream_rwops.hpp"
 
 static std::string localizedError(const std::exception& error) {
     if (const auto* api = dynamic_cast<const ApiError*>(&error))
@@ -30,6 +33,10 @@ static std::string localizedError(const std::exception& error) {
 static std::string artist(const Entry& entry) {
     return entry.artist.empty() ? brls::getStr("app/unknown_artist") : entry.artist;
 }
+
+// Set from the audio thread when a track ends, so polling never takes the mixer lock
+// while a streamed read may be waiting for the network.
+static std::atomic<bool> musicFinished{false};
 
 static std::string salt() {
     unsigned char random[16];
@@ -68,9 +75,14 @@ class App : public brls::Activity {
     brls::Button *favorites = nullptr, *favoriteKind = nullptr, *lyricsButton = nullptr;
     brls::Button *albumsNav = nullptr, *lyricsNav = nullptr;
     brls::Image* playerCover = nullptr;
-    std::vector<std::pair<std::string, brls::Image*>> coverTargets;
+    struct CoverTarget { std::string id, key; brls::Image* image; };
+    std::vector<CoverTarget> coverTargets;
     std::map<std::string, std::vector<char>> coverCache;
-    std::future<std::pair<std::string, std::vector<char>>> coverJob;
+    std::vector<std::future<std::pair<std::string, std::vector<char>>>> coverJobs;
+    std::set<std::string> coverRequests;
+    // False once every cover target has a texture or a failed fetch, so polling can stop early.
+    bool coversPending = false;
+    static constexpr size_t CoverJobLimit = 3, CoverDecodesPerFrame = 3;
     std::string playerCoverId;
     LyricsScreen* lyricsScreen = nullptr;
     bool reloadLyrics = false, logoutRequested = false;
@@ -102,7 +114,7 @@ class App : public brls::Activity {
     std::string lastClock;
 
     std::vector<Entry> favoriteAlbums, favoriteTracks;
-    bool favoritesMode = false, favoriteSongs = false, lyricsView = false;
+    bool favoritesMode = false, favoriteSongs = false, lyricsView = false, favoritesLoaded = false;
     std::vector<Entry> cachedAlbums;
     std::vector<std::pair<std::string, brls::Box*>> trackRows;
     std::string selectedAlbum;
@@ -113,8 +125,10 @@ class App : public brls::Activity {
     NVGcolor accent, muted, panel;
     std::future<std::function<void()>> job;
     std::vector<Entry> queue;
-    std::vector<char> audio;
     Mix_Music* music = nullptr;
+    std::shared_ptr<StreamBuffer> stream;
+    // Cancelled downloads finish on their own thread; they are joined once done.
+    std::vector<std::shared_ptr<StreamBuffer>> retiredStreams;
     size_t current = 0;
     int offset = 0;
     bool audioReady = false;
@@ -128,50 +142,66 @@ class App : public brls::Activity {
         parent->addView(image);
         return image;
     }
+    void addCover(const std::string& id, brls::Image* image) {
+        coverTargets.push_back({id, "256:" + id, image});
+        coversPending = true;
+    }
+    void waitCoverJobs() {
+        for (auto& cover : coverJobs) { cover.wait(); try { cover.get(); } catch (...) {} }
+        coverJobs.clear(); coverRequests.clear();
+    }
     void pollCovers() {
-        if (coverJob.valid() && coverJob.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
-            auto result = coverJob.get();
+        for (auto cover = coverJobs.begin(); cover != coverJobs.end();) {
+            if (cover->wait_for(std::chrono::seconds(0)) != std::future_status::ready) { ++cover; continue; }
+            auto result = cover->get();
+            cover = coverJobs.erase(cover);
+            coverRequests.erase(result.first);
             if (coverCache.size() >= 64) {
                 const auto unused = std::find_if(coverCache.begin(), coverCache.end(), [this](const auto& cached) {
                     if (cached.first == "768:" + playerCoverId) return false;
-                    return std::none_of(coverTargets.begin(), coverTargets.end(), [&](const auto& target) { return cached.first == "256:" + target.first; });
+                    return std::none_of(coverTargets.begin(), coverTargets.end(), [&](const auto& target) { return cached.first == target.key; });
                 });
                 assert(unused != coverCache.end()); // Home has at most 60 covers plus the player.
                 if (unused != coverCache.end()) coverCache.erase(unused);
             }
             coverCache[result.first] = std::move(result.second);
+            coversPending = true;
         }
-        auto targets = coverTargets;
-        targets.insert(targets.begin(), {playerCoverId, playerCover});
-        for (const auto& target : targets) {
-            if (target.first.empty() || target.second->getTexture()) continue;
-            if (lyricsScreen && target.second != playerCover) continue;
-            if (target.second != playerCover && (target.second->getY() + target.second->getHeight() < scroll->getY()
-                || target.second->getY() > scroll->getY() + scroll->getHeight())) continue;
-            const bool hero = target.second == playerCover;
-            const auto key = std::string(hero ? "768:" : "256:") + target.first;
+        if (!coversPending) return;
+        bool waiting = false;
+        size_t decoded = 0;
+        // Decoding is capped per frame so a full Home screen does not stall one frame.
+        auto visit = [&](const std::string& id, const std::string& key, brls::Image* image, bool hero) {
+            if (id.empty() || image->getTexture()) return;
+            if (!hero && (lyricsScreen || image->getY() + image->getHeight() < scroll->getY()
+                || image->getY() > scroll->getY() + scroll->getHeight())) { waiting = true; return; }
             auto cached = coverCache.find(key);
             if (cached != coverCache.end()) {
-                if (!cached->second.empty()) {
-                    if (!target.second->setImageFromMemory(reinterpret_cast<const unsigned char*>(cached->second.data()), static_cast<int>(cached->second.size())))
-                        cached->second.clear();
-                }
-            } else if (!coverJob.valid() && api && !job.valid()) {
-                const auto id = target.first;
-                coverJob = std::async(std::launch::async, [this, id, key, hero] {
-                    std::vector<char> bytes;
-                    try { bytes = api->request("getCoverArt", {{"id", id}, {"size", hero ? "768" : "256"}}, salt(), 512 * 1024); }
-                    catch (const std::exception&) {}
-                    return std::make_pair(key, std::move(bytes));
-                });
+                if (cached->second.empty()) return;
+                if (decoded == CoverDecodesPerFrame) { waiting = true; return; }
+                ++decoded;
+                if (!image->setImageFromMemory(reinterpret_cast<const unsigned char*>(cached->second.data()), static_cast<int>(cached->second.size())))
+                    cached->second.clear();
+                return;
             }
-        }
+            waiting = true;
+            if (!api || coverJobs.size() >= CoverJobLimit || !coverRequests.insert(key).second) return;
+            coverJobs.push_back(std::async(std::launch::async, [this, id, key, hero] {
+                std::vector<char> bytes;
+                try { bytes = api->request("getCoverArt", {{"id", id}, {"size", hero ? "768" : "256"}}, salt(), 512 * 1024); }
+                catch (const std::exception&) {}
+                return std::make_pair(key, std::move(bytes));
+            }));
+        };
+        visit(playerCoverId, "768:" + playerCoverId, playerCover, true);
+        for (const auto& target : coverTargets) visit(target.id, target.key, target.image, false);
+        coversPending = waiting;
     }
     void refreshLibrary() {
         if (job.valid()) return;
         preserveFocus = reload;
         if (mode == LibraryMode::Home) loadHome(true);
-        else if (mode == LibraryMode::Favorites) loadFavorites(favoriteSongs);
+        else if (mode == LibraryMode::Favorites) loadFavorites(favoriteSongs, true);
         else if (mode == LibraryMode::Artists) { artistCatalog.loaded = false; loadArtists(offset); }
         else if (mode == LibraryMode::Songs) { songCatalog.loaded = false; loadSongs(offset); }
         else if (mode == LibraryMode::ArtistAlbums) { Entry entry; entry.id = selectedArtistId; entry.title = selectedArtist; loadArtist(entry); }
@@ -378,17 +408,17 @@ class App : public brls::Activity {
                 art->setAlignSelf(brls::AlignSelf::CENTER);
                 art->setMarginRight(0);
                 art->setMarginBottom(8);
-                coverTargets.push_back({entry.coverArt, art});
+                addCover(entry.coverArt, art);
                 cards.push_back(row);
             }
-            if (!grid && entry.kind != EntryKind::Song) coverTargets.push_back({entry.coverArt, cover(row, 56)});
+            if (!grid && entry.kind != EntryKind::Song) addCover(entry.coverArt, cover(row, 56));
             if (!grid && entry.kind == EntryKind::Song) {
                 auto number = label(row, std::to_string(offset + i + 1), 19, 56);
                 number->setTextColor(muted);
                 number->setWidth(64);
                 number->setMarginRight(14);
                 number->setHorizontalAlign(brls::HorizontalAlign::RIGHT);
-                if (mode == LibraryMode::Favorites) coverTargets.push_back({entry.coverArt, cover(row, 56)});
+                if (mode == LibraryMode::Favorites) addCover(entry.coverArt, cover(row, 56));
             }
             auto text = new brls::Box();
             text->setAxis(brls::Axis::COLUMN);
@@ -470,7 +500,7 @@ class App : public brls::Activity {
                 card->setCornerRadius(12); card->setHighlightCornerRadius(12);
                 card->setBackgroundColor(nvgRGBA(110, 115, 165, 28)); card->setFocusable(true); card->setLineColor(accent);
                 auto art = cover(card, HomeCardWidth - 16); art->setMarginRight(0); art->setMarginBottom(8);
-                coverTargets.push_back({entry.coverArt, art});
+                addCover(entry.coverArt, art);
                 label(card, entry.title, 18, 24);
                 label(card, artist(entry), 15, 20)->setTextColor(muted);
                 card->registerClickAction([this, entry, tracks, section, item](brls::View*) {
@@ -517,8 +547,13 @@ class App : public brls::Activity {
         if (!api) { configure(); if (!api) return; }
         if (homeLoaded && !refresh) { showHome(); return; }
         launch([this] {
-            auto rows = fetchHome(*api, salt);
-            return [this, rows] { homeSections = rows; homeLoaded = true; showHome(); };
+            std::optional<Starred> starred;
+            auto rows = fetchHome(*api, salt, &starred);
+            return [this, rows = std::move(rows), starred = std::move(starred)]() mutable {
+                homeSections = std::move(rows); homeLoaded = true;
+                if (starred) { favoriteAlbums = std::move(starred->albums); favoriteTracks = std::move(starred->songs); favoritesLoaded = true; }
+                showHome();
+            };
         }, brls::getStr("app/loading_home"));
     }
     void showAlbumPage(const std::vector<Entry>& all, int page) {
@@ -542,16 +577,16 @@ class App : public brls::Activity {
                     auto body = Api::response(api->request("search3", {{"query", query}, {"artistCount", "0"}, {"songCount", "0"}, {"albumCount", "500"}, {"albumOffset", std::to_string(start)}}, salt()));
                     auto part = Api::entries(body.get(), "searchResult3", "album");
                     if (all.size() + part.size() > 10000) throw ApiError("response_limit");
-                    all.insert(all.end(), part.begin(), part.end());
+                    all.insert(all.end(), std::make_move_iterator(part.begin()), std::make_move_iterator(part.end()));
                     if (part.size() < 500) break;
                 }
                 sortAlbums(all, order);
-                return std::function<void()>([this, all, page] { searchAlbums = all; searchCacheValid = true; showAlbumPage(searchAlbums, page); });
+                return std::function<void()>([this, all = std::move(all), page]() mutable { searchAlbums = std::move(all); searchCacheValid = true; showAlbumPage(searchAlbums, page); });
             }
             const char* types[] = {"alphabeticalByName", "alphabeticalByArtist", "newest"};
             auto body = Api::response(api->request("getAlbumList2", {{"type", types[order]}, {"size", "50"}, {"offset", std::to_string(page)}}, salt()));
             auto entries = Api::entries(body.get(), "albumList2", "album");
-            return std::function<void()>([this, entries, page] { offset = page; mode = LibraryMode::Albums; favoritesMode = false; favoriteSongs = false; cachedAlbums = entries; show(entries, true, page); });
+            return std::function<void()>([this, entries = std::move(entries), page]() mutable { offset = page; mode = LibraryMode::Albums; favoritesMode = false; favoriteSongs = false; cachedAlbums = std::move(entries); show(cachedAlbums, true, page); });
         }, brls::getStr("app/loading_albums"));
     }
     Catalog& catalog(LibraryMode target) { return target == LibraryMode::Artists ? artistCatalog : songCatalog; }
@@ -639,18 +674,19 @@ class App : public brls::Activity {
         launch([this, entry, page] {
             auto body = Api::response(api->request("getArtist", {{"id", entry.id}}, salt()));
             auto albums = Api::entries(body.get(), "artist", "album");
-            return [this, entry, albums, page] { selectedArtist = entry.title; selectedArtistId = entry.id; artistAlbums = albums; showArtistPage(page < static_cast<int>(albums.size()) ? page : 0); };
+            return [this, entry, albums = std::move(albums), page]() mutable { selectedArtist = entry.title; selectedArtistId = entry.id; artistAlbums = std::move(albums); showArtistPage(page < static_cast<int>(artistAlbums.size()) ? page : 0); };
         }, brls::getStr("app/opening_album", entry.title));
     }
-    void loadFavorites(bool songs) {
+    void loadFavorites(bool songs, bool refresh = false) {
         if (job.valid()) return;
         if (!api) { configure(); if (!api) return; }
+        if (favoritesLoaded && !refresh) { showFavoritePage(songs, 0); return; }
         launch([this, songs] {
             auto body = Api::response(api->request("getStarred2", {}, salt()));
             auto albums = Api::entries(body.get(), "starred2", "album");
             auto tracks = Api::entries(body.get(), "starred2", "song");
-            return [this, songs, albums, tracks] {
-                favoriteAlbums = albums; favoriteTracks = tracks;
+            return [this, songs, albums = std::move(albums), tracks = std::move(tracks)]() mutable {
+                favoriteAlbums = std::move(albums); favoriteTracks = std::move(tracks); favoritesLoaded = true;
                 showFavoritePage(songs, 0);
             };
         }, brls::getStr("app/loading_favorites"));
@@ -662,7 +698,7 @@ class App : public brls::Activity {
             auto body = Api::response(api->request("getAlbum", {{"id", album.id}}, salt()));
             auto tracks = Api::entries(body.get(), "album", "song");
             for (auto& track : tracks) if (track.coverArt.empty()) track.coverArt = album.coverArt;
-            return [this, tracks, album] {
+            return [this, tracks = std::move(tracks), album] {
                 mode = LibraryMode::AlbumTracks; offset = 0;
                 heading->setText(album.title);
                 libraryInfo->setText(artist(album));
@@ -730,8 +766,10 @@ class App : public brls::Activity {
     }
     void stop() {
         waveform.setState(WaveformState::Stopped);
+        // Cancel first so a read waiting for data returns before Mix_HaltMusic takes the mixer lock.
+        if (stream) { stream->cancel(); retiredStreams.push_back(std::move(stream)); }
         if (music) { Mix_HaltMusic(); Mix_FreeMusic(music); music = nullptr; }
-        audio.clear();
+        musicFinished = false;
         clock.reset();
     }
     void play(size_t index) {
@@ -745,27 +783,51 @@ class App : public brls::Activity {
         if (playerCoverId != track.coverArt) {
             playerCover->clearImage();
             playerCoverId = track.coverArt;
+            coversPending = true;
         }
         const bool cacheEnabled = preferences.cacheSongs;
         launch([this, track, cacheEnabled] {
-            // shortcut: buffer one MP3 up to 64 MiB; use a ring buffer for long recordings.
-            std::vector<char> bytes;
-            bool cacheFailed = false;
-            SongCache cache;
-            if (cacheEnabled) { try { bytes = cache.load(*api, track.id); } catch (...) { cacheFailed = true; } }
-            if (bytes.empty()) {
-                bytes = api->request("stream", {{"id", track.id}, {"format", "mp3"}, {"maxBitRate", std::to_string(StreamBitRate)}}, salt(), 64 * 1024 * 1024);
-                if (cacheEnabled) { try { cache.save(*api, track.id, bytes); } catch (...) { cacheFailed = true; } }
+            struct Loaded { Mix_Music* music = nullptr; ~Loaded() { if (music) Mix_FreeMusic(music); } };
+            bool cacheFailed = false, cached = false;
+            SDL_RWops* rw = nullptr;
+            std::shared_ptr<StreamBuffer> download;
+            if (cacheEnabled) {
+                try { const auto file = SongCache().find(*api, track.id); if (!file.empty()) cached = (rw = SDL_RWFromFile(file.c_str(), "rb")) != nullptr; }
+                catch (...) { cacheFailed = true; }
             }
-            return [this, track, cacheEnabled, cacheFailed, bytes = std::move(bytes)]() mutable {
-                if (suppressPlayback) { refreshPlayer(); return; }
-                audio = std::move(bytes);
-                auto rw = SDL_RWFromConstMem(audio.data(), static_cast<int>(audio.size()));
-                if (!rw) throw std::runtime_error(brls::getStr("app/playback_error", SDL_GetError()));
-                music = Mix_LoadMUS_RW(rw, 1);
-                if (!music || Mix_PlayMusic(music, 0) < 0) {
+            if (!rw) {
+                // Play while downloading; the finished download is written to the cache in the background.
+                const auto* client = api.get();
+                std::function<bool(const StreamBuffer&)> save;
+                if (cacheEnabled) save = [client, id = track.id](const StreamBuffer& data) {
+                    const auto size = data.size();
+                    SongCache().save(*client, id, static_cast<size_t>(size), [&data](int fd) { return data.writeTo(fd); });
+                    return true;
+                };
+                download = std::make_shared<StreamBuffer>(*api, std::vector<std::pair<std::string, std::string>>{
+                    {"id", track.id}, {"format", "mp3"}, {"maxBitRate", std::to_string(StreamBitRate)}}, salt(), 64 * 1024 * 1024, std::move(save));
+                rw = streamRWops(download);
+            }
+            if (!rw) throw std::runtime_error(brls::getStr("app/playback_error", SDL_GetError()));
+            auto loaded = std::make_shared<Loaded>();
+            loaded->music = Mix_LoadMUS_RW(rw, 1); // Reads only the first frames; frees rw on failure.
+            if (!loaded->music) {
+                const std::string error = Mix_GetError();
+                if (download) download->check();
+                if (cached) { try { SongCache().erase(*api, track.id); } catch (...) {} }
+                throw std::runtime_error(brls::getStr("app/playback_error", error));
+            }
+            return [this, track, cached, cacheFailed, loaded, download]() mutable {
+                if (suppressPlayback) {
+                    if (download) { download->cancel(); retiredStreams.push_back(std::move(download)); }
+                    refreshPlayer(); return;
+                }
+                music = std::exchange(loaded->music, nullptr);
+                stream = std::move(download);
+                musicFinished = false;
+                if (Mix_PlayMusic(music, 0) < 0) {
                     const std::string error = Mix_GetError();
-                    if (cacheEnabled) { try { SongCache().erase(*api, track.id); } catch (...) {} }
+                    if (cached) { try { SongCache().erase(*api, track.id); } catch (...) {} }
                     stop();
                     throw std::runtime_error(brls::getStr("app/playback_error", error));
                 }
@@ -882,15 +944,15 @@ class App : public brls::Activity {
             launch([this, query] {
                 auto body = Api::response(api->request("search3", {{"query", query}, {"artistCount", "0"}, {"albumCount", "0"}, {"songCount", "50"}}, salt()));
                 auto tracks = Api::entries(body.get(), "searchResult3", "song");
-                return [this, tracks] { remoteResults = tracks; remoteResultsSet = true; remoteView = brls::getStr("app/songs"); };
+                return [this, tracks = std::move(tracks)]() mutable { remoteResults = std::move(tracks); remoteResultsSet = true; remoteView = brls::getStr("app/songs"); };
             }, brls::getStr("app/loading_songs"));
         } else if (command.action == "favorites" || command.action == "shuffle") {
             const bool shuffle = command.action == "shuffle";
             launch([this, shuffle] {
                 auto body = Api::response(api->request("getStarred2", {}, salt()));
                 auto tracks = Api::entries(body.get(), "starred2", "song");
-                return [this, tracks, shuffle] {
-                    favoriteTracks = tracks; remoteResults.assign(tracks.begin(), tracks.begin() + std::min<size_t>(50, tracks.size()));
+                return [this, tracks = std::move(tracks), shuffle]() mutable {
+                    favoriteTracks = std::move(tracks); remoteResults.assign(favoriteTracks.begin(), favoriteTracks.begin() + std::min<size_t>(50, favoriteTracks.size()));
                     remoteResultsSet = true; remoteView = brls::getStr("app/favorite_songs");
                     if (shuffle) shuffleFavorites();
                 };
@@ -930,11 +992,12 @@ class App : public brls::Activity {
         remote.stop(); suppressPlayback = true; stop();
         if (api) api->cancel();
         if (job.valid()) { job.wait(); try { job.get(); } catch (...) {} }
-        if (coverJob.valid()) { coverJob.wait(); try { coverJob.get(); } catch (...) {} }
+        waitCoverJobs();
+        retiredStreams.clear(); // Joins download threads before their Api goes away.
         api.reset();
         queue.clear(); current = 0;
         homeSections = {}; homeLoaded = false; homeSelectedRow = homeSelectedItem = 0;
-        favoriteAlbums.clear(); favoriteTracks.clear(); cachedAlbums.clear();
+        favoriteAlbums.clear(); favoriteTracks.clear(); favoritesLoaded = false; cachedAlbums.clear();
         playlists.clear(); playlistsLoaded = false; openedPlaylist = {}; playlistParentOffset = 0;
         searchAlbums.clear(); artistAlbums.clear(); albumQuery.clear(); artistCatalog = {}; songCatalog = {}; artistParentOffset = 0; selectedArtistId.clear(); openedAlbum = {}; selectedArtist.clear(); selectedAlbum.clear();
         searchCacheValid = false; albumOrder = 0; returnMode = LibraryMode::Home; returnOffset = 0;
@@ -1157,6 +1220,7 @@ public:
                 waveform.channels = channels;
                 Mix_SetPostMix(AudioWaveform::postMix, &waveform);
             } else brls::Logger::warning("Waveform disabled: unsupported mixer output format");
+            Mix_HookMusicFinished([] { musicFinished = true; });
         }
         configure();
         applyRemote();
@@ -1211,7 +1275,9 @@ public:
             updateNavigation();
             refreshPlayer();
         }
-        if (music && !job.valid() && !Mix_PlayingMusic() && !Mix_PausedMusic()) {
+        retiredStreams.erase(std::remove_if(retiredStreams.begin(), retiredStreams.end(), [](const auto& old) { return old->finished(); }), retiredStreams.end());
+        if (stream && stream->takeCompletionFailure()) status->setText(brls::getStr("app/playback_cache_error"));
+        if (music && !job.valid() && musicFinished.exchange(false)) {
             stop();
             if (current + 1 < queue.size()) play(current + 1);
             else { refreshPlayer(); playerState->setText(brls::getStr("app/finished")); }
@@ -1234,9 +1300,10 @@ public:
         remote.stop();
         if (api) api->cancel();
         if (job.valid()) { job.wait(); try { job.get(); } catch (...) {} }
-        if (coverJob.valid()) { coverJob.wait(); try { coverJob.get(); } catch (...) {} }
+        waitCoverJobs();
         stop();
-        if (audioReady) Mix_SetPostMix(nullptr, nullptr);
+        retiredStreams.clear();
+        if (audioReady) { Mix_SetPostMix(nullptr, nullptr); Mix_HookMusicFinished(nullptr); }
         Mix_CloseAudio(); Mix_Quit(); SDL_QuitSubSystem(SDL_INIT_AUDIO);
     }
 };

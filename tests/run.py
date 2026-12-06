@@ -7,6 +7,11 @@ import urllib.parse
 
 
 class Server(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"  # Keep-alive lets the client prove connection reuse.
+    requests = 0
+    gzipped = 0
+    connections = set()
+
     def log_message(self, *_):
         pass  # Do not print authenticated request URLs.
 
@@ -18,10 +23,18 @@ class Server(http.server.BaseHTTPRequestHandler):
             self.send_error(401)
             return
         endpoint = url.path.removeprefix("/rest/").removesuffix(".view")
+        Server.requests += 1
+        Server.connections.add(self.client_address)
         status = 200
         body = {"subsonic-response": {"status": "ok"}}
         if endpoint == "getAlbumList2":
             body["subsonic-response"]["albumList2"] = {"album": [{"id": "id /&", "name": "Album", "artist": "Artist", "coverArt": "cover /&"}]}
+            if query.get("u") == ["large-favorites"]:
+                offset = int(query.get("offset", ["0"])[0])
+                size = int(query["size"][0])
+                body["subsonic-response"]["albumList2"]["album"] = [
+                    {"id": f"album-{i}", "name": f"Album {i}"}
+                    for i in range(offset, min(offset + size, 21))]
             if query.get("size") == ["12"]:
                 kind = query.get("type", [""])[0]
                 assert kind in ("frequent", "recent", "random")
@@ -45,9 +58,19 @@ class Server(http.server.BaseHTTPRequestHandler):
                 for i in range(offset, min(offset + 500, count))]}
         elif endpoint == "getArtists":
             body["subsonic-response"]["artists"] = {"index": [{"artist": [{"id": f"artist-{i}", "name": f"Artist {i}"} for i in range(13)]}]}
+            if query.get("u") == ["large-favorites"]:
+                body["subsonic-response"]["artists"]["index"] = [
+                    {"name": str(group), "artist": [
+                        {"id": f"artist-{i}", "name": f"Artist {i}", "ignored": "x" * 1024}
+                        for i in range(group * 1000, (group + 1) * 1000)]}
+                    for group in range(5)]
         elif endpoint == "getArtist":
             assert query.get("id") == ["artist /&"]
             body["subsonic-response"]["artist"] = {"album": [{"id": "id /&", "name": "Album", "artist": "Artist"}]}
+            if query.get("u") == ["large-favorites"]:
+                body["subsonic-response"]["artist"]["album"] = [
+                    {"id": f"album-{i}", "name": f"Album {i}", "artist": "Artist", "ignored": "x" * 1024}
+                    for i in range(5000)]
         elif endpoint == "getPlaylists":
             body["subsonic-response"]["playlists"] = {"playlist": [{"id": "playlist /&", "name": "Evening mix", "songCount": 2, "coverArt": "playlist-cover", "duration": 360}]}
         elif endpoint == "getPlaylist":
@@ -68,6 +91,8 @@ class Server(http.server.BaseHTTPRequestHandler):
                 self.send_error(400)
                 return
             body["subsonic-response"]["album"] = {"song": [{"id": "track", "title": "Track", "duration": 185, "suffix": "flac", "bitRate": 980, "samplingRate": 44100, "bitDepth": 24, "channelCount": 2}]}
+        elif endpoint == "connectionStats":
+            body["subsonic-response"].update(requests=Server.requests, connections=len(Server.connections), gzipped=Server.gzipped)
         elif endpoint == "denied":
             body = {"subsonic-response": {"status": "failed", "error": {"code": 40}}}
         elif endpoint == "getStarred2":
@@ -93,8 +118,18 @@ class Server(http.server.BaseHTTPRequestHandler):
         elif endpoint == "redirect":
             status = 302
         raw = json.dumps(body).encode()
+        gzipped = "gzip" in self.headers.get("Accept-Encoding", "") and endpoint not in ("stream", "getCoverArt", "malformed")
+        if gzipped:
+            import gzip
+            raw = gzip.compress(raw)
+            Server.gzipped += 1
         if endpoint == "stream":
             raw = b"fake mp3"
+            if query.get("id") == ["live-test"]:
+                raw = b"x" * (4 * 1024 * 1024)
+            if query.get("id") == ["tone-test"]:
+                from pathlib import Path
+                raw = Path('tests/fixtures/stream-tone.mp3').read_bytes()
         elif endpoint == "getCoverArt":
             import base64
             raw = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aZV8AAAAASUVORK5CYII=")
@@ -103,9 +138,23 @@ class Server(http.server.BaseHTTPRequestHandler):
         self.send_response(status)
         if status == 302:
             self.send_header("Location", "/must-not-follow")
+        if gzipped:
+            self.send_header("Content-Encoding", "gzip")
         self.send_header("Content-Length", str(len(raw)))
         self.end_headers()
-        self.wfile.write(raw)
+        if endpoint == "stream" and query.get("id") in (["live-test"], ["tone-test"]):
+            # Keep a response open to prove playback reads before completion.
+            import time
+            try:
+                prefix = 8192 if query.get("id") == ["live-test"] else 32768
+                self.wfile.write(raw[:prefix])
+                self.wfile.flush()
+                time.sleep(1)
+                self.wfile.write(raw[prefix:])
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+        else:
+            self.wfile.write(raw)
 
 
 with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Server) as server:
@@ -113,5 +162,6 @@ with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Server) as server:
     try:
         subprocess.run(["/tmp/api_test", f"http://127.0.0.1:{server.server_port}"], check=True)
         subprocess.run(["/tmp/overlay_test", f"http://127.0.0.1:{server.server_port}"], check=True)
+        subprocess.run(["/tmp/http_audio_stream_test", f"http://127.0.0.1:{server.server_port}"], check=True)
     finally:
         server.shutdown()

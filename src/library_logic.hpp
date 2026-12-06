@@ -16,20 +16,36 @@ inline int compareNames(const std::string& a, const std::string& b) {
     }
     return a.size() == b.size() ? 0 : a.size() < b.size() ? -1 : 1;
 }
+inline std::string lowered(const std::string& text) {
+    std::string result(text);
+    for (auto& c : result) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return result;
+}
+// Lowercases each name once instead of on every comparison; catalogs reach 50,000 entries.
 inline void sortEntries(std::vector<Entry>& entries, EntryKind kind, int order) {
-    std::stable_sort(entries.begin(), entries.end(), [kind, order](const Entry& a, const Entry& b) {
+    struct Key { std::string title, artist; size_t index; };
+    std::vector<Key> keys;
+    keys.reserve(entries.size());
+    for (size_t i = 0; i < entries.size(); ++i)
+        keys.push_back({lowered(entries[i].title), kind == EntryKind::Artist ? std::string() : lowered(entries[i].artist), i});
+    std::stable_sort(keys.begin(), keys.end(), [&entries, kind, order](const Key& a, const Key& b) {
+        const auto& left = entries[a.index], & right = entries[b.index];
         if (kind == EntryKind::Artist) {
-            const auto title = compareNames(a.title, b.title);
+            const auto title = a.title.compare(b.title);
             if (title) return order == 1 ? title > 0 : title < 0;
         } else {
-            const auto artist = compareNames(a.artist, b.artist);
+            const auto artist = a.artist.compare(b.artist);
             if (order == 1 && artist) return artist < 0;
-            if (order == 2 && a.created != b.created) return a.created > b.created;
-            const auto title = compareNames(a.title, b.title);
+            if (order == 2 && left.created != right.created) return left.created > right.created;
+            const auto title = a.title.compare(b.title);
             if (title) return title < 0;
         }
-        return a.id < b.id;
+        return left.id < right.id;
     });
+    std::vector<Entry> sorted;
+    sorted.reserve(entries.size());
+    for (const auto& key : keys) sorted.push_back(std::move(entries[key.index]));
+    entries = std::move(sorted);
 }
 inline void sortAlbums(std::vector<Entry>& entries, int order) { sortEntries(entries, EntryKind::Album, order); }
 template<class Generator> std::vector<Entry> shuffledFavorites(std::vector<Entry> songs, Generator& generator) {

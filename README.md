@@ -134,8 +134,8 @@ uses Switch local time. Irrelevant appearance controls hide automatically.
 ### Song cache
 
 Enable **Settings → Layout → Cache songs**; it is off by default. Played songs
-are saved under `/switch/navidrome_nx/song-cache` and reused before downloading
-again. Older entries are evicted to keep a maximum of **15 songs total**.
+are saved under `/switch/navidrome_nx/song-cache` in the background once their
+download finishes, and are read from SD before downloading again. Older entries are evicted to keep a maximum of **15 songs total**.
 Server/account-specific hashed filenames keep accounts separate. Files contain
 MP3 audio, not credentials. Storage failures show a warning and leave playback
 working when the song can still be fetched.
@@ -148,7 +148,8 @@ control the separate Ultrahand cache.
 
 ## Artwork and lyrics
 
-Visible artwork loads outside the UI thread with a 64-image RAM cache. The
+Visible artwork loads outside the UI thread, up to three images at a time, with
+a 64-image RAM cache; a few images are decoded per frame. The
 player requests 768px artwork; grid cards request 256px. Quality depends on the
 source image. Responses are capped at 512 KiB and decoded dimensions at 1024×1024.
 Missing/invalid art uses a placeholder without stopping audio.
@@ -186,16 +187,20 @@ to the internet. Guest-network isolation can prevent access.
 
 Outputs `dist/NavidromeNX-ultrahand.zip` and the extracted SD layout in
 `dist/ultrahand/`. The package includes `NavidromeNX.ovl` and a pinned sys-tune
-2.0.0 / IPC API 4 audio module. It does not include Ultrahand or Atmosphère.
+2.0.0-based audio module extended with IPC API 5 for direct streaming. It does
+not include Ultrahand or Atmosphère. Install both files and reboot to stream.
 
 The overlay provides artwork, actual playback progress, transport controls, and
 Favorites → songs, Albums → songs, and Artists → albums → songs. It reads the
-login saved by the app. Selecting a song downloads its displayed page of up to
-10 tracks to SD before queueing. sys-tune can continue playing the cached page
-with the overlay closed.
+login saved by the app. Playback mode defaults to Streaming; selecting a song
+queues its displayed page of up to 10 tracks without saving audio. Download page
+is optional, and Home → Play downloaded songs plays existing overlay downloads
+offline. Stop and clear queue is available on every page. sys-tune continues
+playing with the overlay closed.
 
-This is a **separate queue** from the Borealis app and Android remote. It does
-not provide unlimited Navidrome streaming in the background. See
+This is a **separate queue** from the Borealis app and Android remote. It
+streams/downloads one queued page at a time. Direct streaming requires Wi-Fi;
+its Switch hardware validation is pending. See
 [installation, controls, cache limits, licensing, and hardware-test status](docs/ultrahand.md).
 The [original feasibility assessment](docs/ultrahand-feasibility.md) records a
 proposed future unified service architecture, not the current implementation.
@@ -245,9 +250,9 @@ have not been established by local tests or the app's Switch confirmation.
 
 ## Limitations
 
-- One complete MP3 is downloaded or read from cache into RAM before playback,
-  at most 64 MiB. No progressive streaming, seeking, scrobbling, or offline
-  library browser is implemented.
+- Playback starts while the MP3 downloads into RAM, at most 64 MiB per track;
+  cached songs play from SD. A network stall longer than 15 seconds ends the
+  track. No seeking, scrobbling, or offline library browser is implemented.
 - Navidrome must support MP3 transcoding for non-MP3 sources.
 - Lyrics synchronization uses an estimated playback clock, without word-level
   karaoke or audio-device latency adjustment.

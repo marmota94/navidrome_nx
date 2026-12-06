@@ -3,6 +3,10 @@
 #include "sdmc/sdmc.hpp"
 
 #include <cstring>
+#include "http_audio_stream.hpp"
+#include "stream_track.hpp"
+#include "login.hpp"
+#include <atomic>
 
 // NOTE: when updating dr_libs, check for TUNE-FIX comment for patches.
 #ifdef WANT_FLAC
@@ -132,12 +136,12 @@ namespace {
 Source::Source(FsFile &&file) : m_file(file), m_offset(0), m_size(0) {
     file = {};
     m_buffered.off = m_buffered.size = 0;
-    if (R_FAILED(fsFileGetSize(&this->m_file, &this->m_size)))
+    if (!this->m_file.s.session || R_FAILED(fsFileGetSize(&this->m_file, &this->m_size)))
         this->m_size = 0;
 }
 
 Source::~Source() {
-    fsFileClose(&this->m_file);
+    if (this->m_file.s.session) fsFileClose(&this->m_file);
     this->m_offset = 0;
     this->m_size   = 0;
 }
@@ -275,7 +279,7 @@ s64 Source::TellFile() {
 bool Source::Done() {
     auto [current, total] = this->Tell();
 
-    return current == total;
+    return total != 0 && current == total;
 }
 
 #ifdef WANT_FLAC
@@ -427,7 +431,63 @@ class WavFile final : public Source {
 };
 #endif
 
-std::unique_ptr<Source> OpenFile(const char *path) {
+namespace { bool streamingReady = false; }
+void InitializeStreaming() {
+    SocketInitConfig config = *socketGetDefaultInitConfig();
+    config.tcp_tx_buf_size = 16 * 1024; config.tcp_rx_buf_size = 64 * 1024;
+    config.tcp_tx_buf_max_size = 0; config.tcp_rx_buf_max_size = 0;
+    config.num_bsd_sessions = 1;
+    if (R_FAILED(socketInitialize(&config))) return;
+    if (curl_global_init(CURL_GLOBAL_DEFAULT) != CURLE_OK) { socketExit(); return; }
+    streamingReady = true;
+}
+void ExitStreaming() {
+    if (streamingReady) { curl_global_cleanup(); socketExit(); streamingReady = false; }
+}
+#ifdef WANT_MP3
+class Mp3Stream final : public Source {
+    HttpAudioStream network;
+    drmp3 decoder{};
+    bool initialized = false;
+    std::atomic<u32> currentFrame{0};
+    static size_t read(void* self, void* out, size_t count) {
+        return static_cast<Mp3Stream*>(self)->network.read(out, count);
+    }
+public:
+    Mp3Stream(const std::string& url, bool (*cancelled)()) : Source(FsFile{}), network(url, cancelled) {
+        // A non-seekable decoder starts after the first frame, without scanning
+        // the entire recording to calculate its duration.
+        initialized = drmp3_init(&decoder, read, nullptr, nullptr, nullptr, this, mp3_alloc_ptr);
+    }
+    ~Mp3Stream() override { if (initialized) drmp3_uninit(&decoder); }
+    bool IsOpen() override { return initialized; }
+    size_t Decode(size_t count, s16* output) override {
+        std::scoped_lock lock(m_mutex);
+        const auto frames = drmp3_read_pcm_frames_s16(&decoder, count / decoder.channels, output);
+        currentFrame = decoder.currentPCMFrame;
+        return decoder.channels * sizeof(s16) * frames;
+    }
+    std::pair<u32, u32> Tell() override { return {currentFrame.load(), 0}; }
+    bool Seek(u64) override { return false; }
+    int GetSampleRate() override { return decoder.sampleRate; }
+    int GetChannelCount() override { return decoder.channels; }
+};
+#endif
+std::unique_ptr<Source> OpenFile(const char *path, bool (*cancelled)()) {
+#ifdef WANT_MP3
+    if (isStreamTrack(path)) {
+        if (!streamingReady) return nullptr;
+        try {
+            auto config = loadLoginConfig();
+            if (!config) return nullptr;
+            Api api(config.get());
+            const auto mounted = std::string("sdmc:") + path;
+            const auto entry = loadStreamTrack(mounted.c_str(), api);
+            const auto url = api.authenticatedUrl("stream", {{"id", entry.id}, {"format", "mp3"}, {"maxBitRate", "192"}}, std::to_string(randomGet64()));
+            return std::make_unique<Mp3Stream>(url, cancelled);
+        } catch (...) { return nullptr; }
+    }
+#endif
     const auto type = GetSourceType(path);
     if (type == SourceType::NONE)
         return nullptr;
@@ -460,6 +520,7 @@ std::unique_ptr<Source> OpenFile(const char *path) {
 }
 
 SourceType GetSourceType(const char* path) {
+    if (isStreamTrack(path)) return SourceType::MP3;
     const auto ext = std::strrchr(path, '.');
     if (!ext) {
         return SourceType::NONE;
