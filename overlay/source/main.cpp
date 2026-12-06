@@ -76,6 +76,7 @@ class PlayerGui : public tsl::Gui {
         connected = true;
     }
     void cancelJob() {
+        if (busy() && jobKind == Job::Artwork) requestedArt.clear();
         ++generation;
         if (activeApi) activeApi->cancel();
     }
@@ -151,7 +152,7 @@ class PlayerGui : public tsl::Gui {
             auto path = overlay::cacheTrack(*api, tracks[queued.size()], protectedFiles);
             return [this, path = std::move(path), tracks = std::move(tracks), queued = std::move(queued)]() mutable {
                 if (!connected || !queueMatches(queued)) return;
-                check(tuneEnqueue(servicePath(path).c_str(), TuneEnqueueType_Back));
+                check(tuneEnqueue(servicePath(path).c_str(), TuneEnqueueType_BackResume));
                 queued.push_back(std::move(path));
                 prefetch(std::move(tracks), std::move(queued));
             };

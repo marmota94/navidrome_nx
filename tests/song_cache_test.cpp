@@ -1,5 +1,6 @@
 #include "song_cache.hpp"
 #include <cassert>
+#include <future>
 #include <iostream>
 int main() {
     auto root = std::filesystem::path("/tmp/navidrome-song-cache-test");
@@ -50,10 +51,34 @@ int main() {
     cache.eraseDownload(named->filename);
     assert(!std::filesystem::exists(root / (named->filename + ".json")));
     assert(cache.downloads().size() == 1 && cache.load(api, "legacy") == bytes);
+    for (const auto& secondId : {"second-write", "first-write"}) {
+        cache.erase(api, "first-write");
+        std::promise<void> writing, release, secondStarted;
+        auto ready = release.get_future();
+        auto first = std::async(std::launch::async, [&] {
+            cache.save(api, "first-write", bytes.size(), [&](int fd) {
+                writing.set_value();
+                ready.wait();
+                return ::write(fd, bytes.data(), bytes.size()) == static_cast<ssize_t>(bytes.size());
+            });
+        });
+        writing.get_future().wait();
+        auto second = std::async(std::launch::async, [&] {
+            secondStarted.set_value();
+            SongCache(root).save(api, secondId, bytes);
+        });
+        secondStarted.get_future().wait();
+        const auto secondStatus = second.wait_for(std::chrono::milliseconds(100));
+        release.set_value();
+        first.get();
+        second.get();
+        assert(secondStatus == std::future_status::timeout);
+        assert(cache.load(api, "first-write") == bytes && cache.load(api, secondId) == bytes);
+    }
     std::filesystem::remove_all(root);
     std::ofstream(root) << "not a directory";
     rejected = false; try { cache.save(api, "fail", bytes); } catch (...) { rejected = true; }
     assert(rejected);
     std::filesystem::remove(root);
-    std::cout << "15-song cache, eviction, account separation and storage failure checks passed\n";
+    std::cout << "15-song cache, overlapping writes, eviction, account separation and storage failure checks passed\n";
 }

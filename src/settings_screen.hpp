@@ -189,6 +189,7 @@ public:
         section(pages[2], "app/settings_remote", "app/settings_remote_hint");
         option(pages[2], aurore::getStr("app/web_remote"), [this] { return toggle(preferences.remoteEnabled); }, [](int) { preferences.remoteEnabled = !preferences.remoteEnabled; });
         remoteAddress = new aurore::Label(); remoteAddress->setFontSize(18); remoteAddress->setHeight(180); remoteAddress->setShrink(0); pages[2]->addView(remoteAddress);
+        remoteAddress->setId("settings/remote-address");
         section(pages[3], "app/settings_account", "app/settings_account_hint");
         const std::pair<const char*, std::string> accountFields[] = {{"app/login_server", accountServer}, {"app/login_username", accountUser}};
         for (const auto& field : accountFields) {

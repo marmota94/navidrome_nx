@@ -18,14 +18,34 @@ int main(int argc, char** argv) {
     assert(overlay::cacheName(std::filesystem::path(path).filename()));
     assert(!overlay::cacheName("../../track.mp3") && !overlay::cacheName(std::string(32, 'G') + ".mp3"));
     assert(protectedFiles.count(path));
-    std::ifstream file(path); std::string bytes((std::istreambuf_iterator<char>(file)), {});
-    assert(bytes == "fake mp3");
+    assert(overlay::playableMp3(path.c_str()));
     auto metadata = overlay::readMetadata(path, root.string());
     assert(metadata.id == entry.id && metadata.title == entry.title && metadata.coverArt == entry.coverArt);
     assert(overlay::readMetadata(root.string() + "/../secret.mp3", root.string()).id.empty());
     assert(overlay::readMetadata("/etc/passwd", root.string()).id.empty());
     auto samePath = overlay::cacheTrack(api, entry, protectedFiles, root.string());
     assert(samePath == path);
+    Entry retry; retry.id = "overlay-retry"; retry.title = "Retry";
+    const auto retryPath = (root / (overlay::cacheKey(api, retry.id) + ".mp3")).string();
+    const auto queuedFiles = protectedFiles;
+    bool rejected = false;
+    try { overlay::cacheTrack(api, retry, protectedFiles, root.string()); }
+    catch (const std::runtime_error& error) { rejected = std::string(error.what()) == "Download did not contain playable MP3 audio"; }
+    assert(rejected && protectedFiles == queuedFiles && overlay::playableMp3(path.c_str()));
+    assert(!std::filesystem::exists(retryPath) && !std::filesystem::exists(retryPath + ".part") && !std::filesystem::exists(retryPath + ".json"));
+
+    // An invalid file left by an older version can be replaced once it is no longer queued.
+    std::ofstream(retryPath) << "invalid legacy cache entry";
+    protectedFiles.insert(retryPath);
+    bool queuedRejected = false;
+    try { overlay::cacheTrack(api, retry, protectedFiles, root.string()); }
+    catch (const std::runtime_error& error) { queuedRejected = std::string(error.what()) == "Invalid cached track: clear the current queue to retry"; }
+    assert(queuedRejected && protectedFiles.count(retryPath) && std::filesystem::exists(retryPath));
+    assert(!overlay::playableMp3(retryPath.c_str()));
+    protectedFiles.erase(retryPath);
+    assert(overlay::cacheTrack(api, retry, protectedFiles, root.string()) == retryPath);
+    assert(protectedFiles.count(retryPath) && overlay::playableMp3(retryPath.c_str()));
+    assert(overlay::readMetadata(retryPath, root.string()).id == retry.id);
     auto originalKey = overlay::cacheKey(api, entry.id);
     json_object_set_new(config.get(), "username", json_string("other")); Api other(config.get());
     assert(overlay::cacheKey(other, entry.id) != originalKey);

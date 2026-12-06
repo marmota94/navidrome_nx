@@ -56,6 +56,8 @@ Select a song to download it and start playback as soon as it is ready. The
 overlay then caches and queues up to two following songs, in order, even when
 they appear on the next page. Keep the overlay open until caching finishes. Once
 queued, those songs can play with the overlay closed or Wi-Fi disconnected.
+Use the sys-tune module bundled with Navidrome NX to continue automatically
+when a track ends before its successor finishes downloading.
 Select another song to start a new set. A failed selected download keeps the
 previous queue. If an upcoming download fails, already queued songs can still
 play. Selecting another list or song takes priority over background caching.
@@ -108,4 +110,5 @@ hardware validation.
 
 Source and license notices are in `vendor/libultrahand/` and `vendor/sys-tune/`.
 The new overlay sources are GPL-2.0-or-later. The sys-tune NPDM configuration
-uses modern key names without changing its title ID or service protocol.
+uses modern key names and retains the upstream title ID. The bundled module
+keeps the API 4 command numbers and supports an additional enqueue mode.

@@ -24,6 +24,7 @@ typedef enum {
 typedef enum {
     TuneEnqueueType_Front,
     TuneEnqueueType_Back,
+    TuneEnqueueType_BackResume, ///< Append and resume if playback stopped at natural queue end.
 
     TuneEnqueueType_Count,
 } TuneEnqueueType;

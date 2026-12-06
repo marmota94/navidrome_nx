@@ -10,6 +10,8 @@
 #include <future>
 #include <functional>
 #include <map>
+#include <set>
+#include <utility>
 #include "api.hpp"
 #include "playback_clock.hpp"
 #include "music_surface.hpp"
@@ -25,6 +27,7 @@
 #include "catalog.hpp"
 #include "cover_flow.hpp"
 #include "song_cache.hpp"
+#include "stream_rwops.hpp"
 
 static std::string localizedError(const std::exception& error) {
     if (const auto* api = dynamic_cast<const ApiError*>(&error))
@@ -49,6 +52,10 @@ static void fillRandomBytes(void* bytes, size_t size) {
     }
 #endif
 }
+// Set from the audio thread when a track ends, so polling never takes the mixer lock
+// while a streamed read may be waiting for the network.
+static std::atomic<bool> musicFinished{false};
+
 static std::string salt() {
     unsigned char random[16];
     fillRandomBytes(random, sizeof(random));
@@ -90,8 +97,12 @@ class App : public aurore::Activity {
     MusicButton *albumsNav = nullptr, *lyricsNav = nullptr;
     aurore::Image* playerCover = nullptr;
     std::vector<std::pair<std::string, aurore::Image*>> coverTargets;
-    std::map<std::string, std::vector<char>> coverCache;
-    std::future<std::pair<std::string, std::vector<char>>> coverJob;
+    struct CachedCover { std::vector<char> bytes; size_t lastUsed; };
+    std::map<std::string, CachedCover> coverCache;
+    size_t coverAccess = 0;
+    std::vector<std::future<std::pair<std::string, std::vector<char>>>> coverJobs;
+    std::set<std::string> coverRequests;
+    static constexpr size_t CoverJobLimit = 3, CoverDecodesPerFrame = 3, CoverCacheLimit = 64;
     std::string playerCoverId;
     LyricsScreen* lyricsScreen = nullptr;
     bool reloadLyrics = false, logoutRequested = false;
@@ -123,7 +134,7 @@ class App : public aurore::Activity {
     std::string lastClock;
 
     std::vector<Entry> favoriteAlbums, favoriteTracks;
-    bool favoritesMode = false, favoriteSongs = false, lyricsView = false;
+    bool favoritesMode = false, favoriteSongs = false, lyricsView = false, favoritesLoaded = false;
     std::vector<Entry> cachedAlbums;
     std::vector<std::pair<std::string, aurore::Box*>> trackRows;
     std::string selectedAlbum;
@@ -142,8 +153,13 @@ class App : public aurore::Activity {
     NVGcolor accent, muted, panel;
     std::future<std::function<void()>> job;
     std::vector<Entry> queue;
-    std::vector<char> audio;
     Mix_Music* music = nullptr;
+    std::shared_ptr<StreamBuffer> stream;
+    std::future<void> pauseJob;
+    bool paused = false, requestedMixerPause = false;
+    bool streamFailed = false;
+    // Cancelled downloads finish on their own thread; they are joined once done.
+    std::vector<std::shared_ptr<StreamBuffer>> retiredStreams;
     size_t current = 0;
     int offset = 0;
     bool audioReady = false;
@@ -157,50 +173,62 @@ class App : public aurore::Activity {
         parent->addView(image);
         return image;
     }
+    void waitCoverJobs() {
+        for (auto& cover : coverJobs) { cover.wait(); try { cover.get(); } catch (...) {} }
+        coverJobs.clear(); coverRequests.clear();
+    }
     void pollCovers() {
-        if (coverJob.valid() && coverJob.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
-            auto result = coverJob.get();
-            if (coverCache.size() >= 64) {
-                const auto unused = std::find_if(coverCache.begin(), coverCache.end(), [this](const auto& cached) {
-                    if (cached.first == "768:" + playerCoverId) return false;
-                    return std::none_of(coverTargets.begin(), coverTargets.end(), [&](const auto& target) { return cached.first == "256:" + target.first; });
-                });
-                assert(unused != coverCache.end()); // Home has at most 60 covers plus the player.
-                if (unused != coverCache.end()) coverCache.erase(unused);
+        for (auto cover = coverJobs.begin(); cover != coverJobs.end();) {
+            if (cover->wait_for(std::chrono::seconds(0)) != std::future_status::ready) { ++cover; continue; }
+            auto result = cover->get();
+            cover = coverJobs.erase(cover);
+            coverRequests.erase(result.first);
+            if (coverCache.size() >= CoverCacheLimit && !coverCache.count(result.first)) {
+                const auto playerKey = "768:" + playerCoverId;
+                auto oldest = coverCache.end();
+                for (auto candidate = coverCache.begin(); candidate != coverCache.end(); ++candidate) {
+                    if (candidate->first != playerKey &&
+                        (oldest == coverCache.end() || candidate->second.lastUsed < oldest->second.lastUsed))
+                        oldest = candidate;
+                }
+                coverCache.erase(oldest);
             }
-            coverCache[result.first] = std::move(result.second);
+            coverCache.insert_or_assign(result.first, CachedCover{std::move(result.second), ++coverAccess});
         }
-        auto targets = coverTargets;
-        targets.insert(targets.begin(), {playerCoverId, playerCover});
-        for (const auto& target : targets) {
-            if (target.first.empty() || target.second->getTexture()) continue;
-            if (lyricsScreen && target.second != playerCover) continue;
-            if (target.second != playerCover && (target.second->getY() + target.second->getHeight() < scroll->getY()
-                || target.second->getY() > scroll->getY() + scroll->getHeight())) continue;
-            const bool hero = target.second == playerCover;
-            const auto key = std::string(hero ? "768:" : "256:") + target.first;
+        size_t decoded = 0;
+        // Decoding is capped per frame so a full Home screen does not stall one frame.
+        auto visit = [&](const std::string& id, aurore::Image* image, bool hero) {
+            if (id.empty() || image->getTexture()) return;
+            if (!hero && (lyricsScreen || image->getY() + image->getHeight() < scroll->getY()
+                || image->getY() > scroll->getY() + scroll->getHeight())) return;
+            const auto key = std::string(hero ? "768:" : "256:") + id;
             auto cached = coverCache.find(key);
             if (cached != coverCache.end()) {
-                if (!cached->second.empty()) {
-                    if (!loadCover(target.second, reinterpret_cast<const unsigned char*>(cached->second.data()), static_cast<int>(cached->second.size())))
-                        cached->second.clear();
-                }
-            } else if (!coverJob.valid() && api && !job.valid()) {
-                const auto id = target.first;
-                coverJob = std::async(std::launch::async, [this, id, key, hero] {
-                    std::vector<char> bytes;
-                    try { bytes = api->request("getCoverArt", {{"id", id}, {"size", hero ? "768" : "256"}}, salt(), 512 * 1024); }
-                    catch (const std::exception&) {}
-                    return std::make_pair(key, std::move(bytes));
-                });
+                auto& entry = cached->second;
+                if (entry.bytes.empty()) return;
+                if (decoded == CoverDecodesPerFrame) return;
+                ++decoded;
+                entry.lastUsed = ++coverAccess;
+                if (!loadCover(image, reinterpret_cast<const unsigned char*>(entry.bytes.data()), static_cast<int>(entry.bytes.size())))
+                    entry.bytes.clear();
+                return;
             }
-        }
+            if (!api || coverJobs.size() >= CoverJobLimit || !coverRequests.insert(key).second) return;
+            coverJobs.push_back(std::async(std::launch::async, [this, id, key, hero] {
+                std::vector<char> bytes;
+                try { bytes = api->request("getCoverArt", {{"id", id}, {"size", hero ? "768" : "256"}}, salt(), 512 * 1024); }
+                catch (const std::exception&) {}
+                return std::make_pair(key, std::move(bytes));
+            }));
+        };
+        visit(playerCoverId, playerCover, true);
+        for (const auto& target : coverTargets) visit(target.first, target.second, false);
     }
     void refreshLibrary() {
         if (job.valid()) return;
         preserveFocus = reload;
         if (mode == LibraryMode::Home) loadHome(true);
-        else if (mode == LibraryMode::Favorites) loadFavorites(favoriteSongs);
+        else if (mode == LibraryMode::Favorites) loadFavorites(favoriteSongs, true);
         else if (mode == LibraryMode::Artists) { artistCatalog.loaded = false; loadArtists(offset); }
         else if (mode == LibraryMode::Songs) { songCatalog.loaded = false; loadSongs(offset); }
         else if (mode == LibraryMode::ArtistAlbums) { Entry entry; entry.id = selectedArtistId; entry.title = selectedArtist; loadArtist(entry); }
@@ -299,16 +327,16 @@ class App : public aurore::Activity {
     void refreshPlayer() {
         const bool busy = job.valid();
         const bool playing = music != nullptr;
-        waveform.setState(!playing ? WaveformState::Stopped : Mix_PausedMusic() ? WaveformState::Paused : WaveformState::Playing);
+        waveform.setState(!playing ? WaveformState::Stopped : paused ? WaveformState::Paused : WaveformState::Playing);
         enable(previous, !busy && !queue.empty() && current > 0);
         enable(next, !busy && !queue.empty() && current + 1 < queue.size());
-        enable(pause, playing);
+        enable(pause, playing || (!busy && streamFailed));
         enable(stopButton, playing && !busy);
         enable(lyricsButton, !queue.empty() && !busy);
         enable(lyricsNav, !queue.empty() && !busy);
-        pause->setText(playing && !Mix_PausedMusic() ? "\ue034" : "\ue037");
-        pause->updateActionHint(aurore::BUTTON_A, aurore::getStr(playing && !Mix_PausedMusic() ? "app/pause" : "app/play"));
-        playerState->setText(playing ? (Mix_PausedMusic() ? aurore::getStr("app/paused") : aurore::getStr("app/playing")) : aurore::getStr("app/ready"));
+        pause->setText(playing && !paused ? "\ue034" : "\ue037");
+        pause->updateActionHint(aurore::BUTTON_A, aurore::getStr(playing && !paused ? "app/pause" : "app/play"));
+        playerState->setText(playing ? (paused ? aurore::getStr("app/paused") : aurore::getStr("app/playing")) : aurore::getStr("app/ready"));
         if (playing) playerState->setText(playerState->getFullText() + " · " + aurore::getStr("app/playback_mp3", StreamBitRate));
         sourceInfo->setText(queue.empty() ? "" : (audioDetails(queue[current]).empty() ? aurore::getStr("app/audio_source_unknown") : aurore::getStr("app/audio_source", audioDetails(queue[current]))));
         if (!queue.empty()) {
@@ -323,10 +351,36 @@ class App : public aurore::Activity {
         }
         lastSecond = -1;
     }
+    long long playbackMilliseconds() const {
+        return stream ? stream->playbackMilliseconds() : clock.milliseconds();
+    }
+    void pollPause() {
+        if (pauseJob.valid()) {
+            if (pauseJob.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return;
+            pauseJob.get();
+        }
+        if (stream && requestedMixerPause != paused) {
+            // A streamed decoder can hold the mixer lock until the next bytes arrive.
+            pauseJob = std::async(std::launch::async, [shouldPause = paused] {
+                if (shouldPause) Mix_PauseMusic(); else Mix_ResumeMusic();
+            });
+            requestedMixerPause = paused;
+        }
+    }
     void togglePause() {
-        if (!music) return;
-        if (Mix_PausedMusic()) { Mix_ResumeMusic(); clock.resume(); }
-        else { Mix_PauseMusic(); clock.pause(); }
+        if (!music) {
+            if (streamFailed) play(current);
+            return;
+        }
+        paused = !paused;
+        if (stream) {
+            stream->setPlaybackPaused(paused);
+            pollPause();
+        } else if (paused) {
+            Mix_PauseMusic(); clock.pause();
+        } else {
+            Mix_ResumeMusic(); clock.resume();
+        }
         refreshPlayer();
     }
     void goBack() {
@@ -563,8 +617,13 @@ class App : public aurore::Activity {
         if (!api) { configure(); if (!api) return; }
         if (homeLoaded && !refresh) { showHome(); return; }
         launch([this] {
-            auto rows = fetchHome(*api, salt);
-            return [this, rows] { homeSections = rows; homeLoaded = true; showHome(); };
+            std::optional<Starred> starred;
+            auto rows = fetchHome(*api, salt, &starred);
+            return [this, rows = std::move(rows), starred = std::move(starred)]() mutable {
+                homeSections = std::move(rows); homeLoaded = true;
+                if (starred) { favoriteAlbums = std::move(starred->albums); favoriteTracks = std::move(starred->songs); favoritesLoaded = true; }
+                showHome();
+            };
         }, aurore::getStr("app/loading_home"));
     }
     void showAlbumPage(const std::vector<Entry>& all, int page) {
@@ -588,16 +647,16 @@ class App : public aurore::Activity {
                     auto body = Api::response(api->request("search3", {{"query", query}, {"artistCount", "0"}, {"songCount", "0"}, {"albumCount", "500"}, {"albumOffset", std::to_string(start)}}, salt()));
                     auto part = Api::entries(body.get(), "searchResult3", "album");
                     if (all.size() + part.size() > 10000) throw ApiError("response_limit");
-                    all.insert(all.end(), part.begin(), part.end());
+                    all.insert(all.end(), std::make_move_iterator(part.begin()), std::make_move_iterator(part.end()));
                     if (part.size() < 500) break;
                 }
                 sortAlbums(all, order);
-                return std::function<void()>([this, all, page] { searchAlbums = all; searchCacheValid = true; showAlbumPage(searchAlbums, page); });
+                return std::function<void()>([this, all = std::move(all), page]() mutable { searchAlbums = std::move(all); searchCacheValid = true; showAlbumPage(searchAlbums, page); });
             }
             const char* types[] = {"alphabeticalByName", "alphabeticalByArtist", "newest"};
             auto body = Api::response(api->request("getAlbumList2", {{"type", types[order]}, {"size", "50"}, {"offset", std::to_string(page)}}, salt()));
             auto entries = Api::entries(body.get(), "albumList2", "album");
-            return std::function<void()>([this, entries, page] { offset = page; mode = LibraryMode::Albums; favoritesMode = false; favoriteSongs = false; cachedAlbums = entries; show(entries, true, page); });
+            return std::function<void()>([this, entries = std::move(entries), page]() mutable { offset = page; mode = LibraryMode::Albums; favoritesMode = false; favoriteSongs = false; cachedAlbums = std::move(entries); show(cachedAlbums, true, page); });
         }, aurore::getStr("app/loading_albums"));
     }
     Catalog& catalog(LibraryMode target) { return target == LibraryMode::Artists ? artistCatalog : songCatalog; }
@@ -682,18 +741,19 @@ class App : public aurore::Activity {
         launch([this, entry, page] {
             auto body = Api::response(api->request("getArtist", {{"id", entry.id}}, salt()));
             auto albums = Api::entries(body.get(), "artist", "album");
-            return [this, entry, albums, page] { selectedArtist = entry.title; selectedArtistId = entry.id; artistAlbums = albums; showArtistPage(page < static_cast<int>(albums.size()) ? page : 0); };
+            return [this, entry, albums = std::move(albums), page]() mutable { selectedArtist = entry.title; selectedArtistId = entry.id; artistAlbums = std::move(albums); showArtistPage(page < static_cast<int>(artistAlbums.size()) ? page : 0); };
         }, aurore::getStr("app/opening_album", entry.title));
     }
-    void loadFavorites(bool songs) {
+    void loadFavorites(bool songs, bool refresh = false) {
         if (job.valid()) return;
         if (!api) { configure(); if (!api) return; }
+        if (favoritesLoaded && !refresh) { showFavoritePage(songs, 0); return; }
         launch([this, songs] {
             auto body = Api::response(api->request("getStarred2", {}, salt()));
             auto albums = Api::entries(body.get(), "starred2", "album");
             auto tracks = Api::entries(body.get(), "starred2", "song");
-            return [this, songs, albums, tracks] {
-                favoriteAlbums = albums; favoriteTracks = tracks;
+            return [this, songs, albums = std::move(albums), tracks = std::move(tracks)]() mutable {
+                favoriteAlbums = std::move(albums); favoriteTracks = std::move(tracks); favoritesLoaded = true;
                 showFavoritePage(songs, 0);
             };
         }, aurore::getStr("app/loading_favorites"));
@@ -705,7 +765,7 @@ class App : public aurore::Activity {
             auto body = Api::response(api->request("getAlbum", {{"id", album.id}}, salt()));
             auto tracks = Api::entries(body.get(), "album", "song");
             for (auto& track : tracks) if (track.coverArt.empty()) track.coverArt = album.coverArt;
-            return [this, tracks, album] {
+            return [this, tracks = std::move(tracks), album] {
                 mode = LibraryMode::AlbumTracks; offset = 0;
                 heading->setText(album.title);
                 libraryInfo->setText(artist(album));
@@ -773,14 +833,20 @@ class App : public aurore::Activity {
     }
     void stop() {
         waveform.setState(WaveformState::Stopped);
+        // Cancel first so a read waiting for data returns before Mix_HaltMusic takes the mixer lock.
+        if (stream) { stream->cancel(); retiredStreams.push_back(std::move(stream)); }
+        if (pauseJob.valid()) pauseJob.get();
         if (music) { Mix_HaltMusic(); Mix_FreeMusic(music); music = nullptr; }
-        audio.clear();
+        musicFinished = false;
+        paused = requestedMixerPause = false;
+        streamFailed = false;
         clock.reset();
     }
     void play(size_t index) {
         if (!audioReady) { status->setText(aurore::getStr("app/audio_error")); return; }
         if (index >= queue.size() || job.valid()) return;
         stop();
+        remoteNotice.clear();
         suppressPlayback = false;
         current = index;
         const auto track = queue[index];
@@ -791,31 +857,66 @@ class App : public aurore::Activity {
         }
         const bool cacheEnabled = preferences.cacheSongs;
         launch([this, track, cacheEnabled] {
-            // shortcut: buffer one MP3 up to 64 MiB; use a ring buffer for long recordings.
-            std::vector<char> bytes;
-            bool cacheFailed = false;
-            SongCache cache;
-            if (cacheEnabled) { try { bytes = cache.load(*api, track.id); } catch (...) { cacheFailed = true; } }
-            if (bytes.empty()) {
-                bytes = api->request("stream", {{"id", track.id}, {"format", "mp3"}, {"maxBitRate", std::to_string(StreamBitRate)}}, salt(), 64 * 1024 * 1024);
-                if (cacheEnabled) { try { cache.save(*api, track.id, bytes); } catch (...) { cacheFailed = true; } }
+            struct Loaded { Mix_Music* music = nullptr; ~Loaded() { if (music) Mix_FreeMusic(music); } };
+            bool cacheFailed = false, cached = false;
+            SDL_RWops* rw = nullptr;
+            std::shared_ptr<StreamBuffer> download;
+            if (cacheEnabled) {
+                try {
+                    SongCache cache;
+                    const auto file = cache.find(*api, track.id);
+                    if (!file.empty()) cached = (rw = SDL_RWFromFile(file.c_str(), "rb")) != nullptr;
+                    if (cached) cache.describe(*api, track);
+                } catch (...) { cacheFailed = true; }
             }
-            if (cacheEnabled && !cacheFailed) {
-                try { cache.describe(*api, track); } catch (...) { cacheFailed = true; }
+            if (!rw) {
+                // Play while downloading; the finished download is written to the cache in the background.
+                const auto* client = api.get();
+                std::function<bool(const StreamBuffer&)> save;
+                if (cacheEnabled) save = [client, track](const StreamBuffer& data) {
+                    const auto size = data.size();
+                    SongCache cache;
+                    cache.save(*client, track.id, static_cast<size_t>(size), [&data](int fd) { return data.writeTo(fd); });
+                    cache.describe(*client, track);
+                    return true;
+                };
+                download = std::make_shared<StreamBuffer>(*api, std::vector<std::pair<std::string, std::string>>{
+                    {"id", track.id}, {"format", "mp3"}, {"maxBitRate", std::to_string(StreamBitRate)}}, salt(), 64 * 1024 * 1024, std::move(save));
+                rw = streamRWops(download);
             }
-            return [this, track, cacheEnabled, cacheFailed, bytes = std::move(bytes)]() mutable {
-                if (suppressPlayback) { refreshPlayer(); return; }
-                audio = std::move(bytes);
-                auto rw = SDL_RWFromConstMem(audio.data(), static_cast<int>(audio.size()));
-                if (!rw) throw std::runtime_error(aurore::getStr("app/playback_error", SDL_GetError()));
-                music = Mix_LoadMUS_RW(rw, 1);
-                if (!music || Mix_PlayMusic(music, 0) < 0) {
+            if (!rw) throw std::runtime_error(aurore::getStr("app/playback_error", SDL_GetError()));
+            auto loaded = std::make_shared<Loaded>();
+#ifndef __SWITCH__
+            const bool progressive = download && download->size() < 0;
+#endif
+            loaded->music = Mix_LoadMUS_RW(rw, 1); // Reads only the first frames; frees rw on failure.
+#ifndef __SWITCH__
+            // Newer desktop mixers can require a valid end seek to open an MP3.
+            if (!loaded->music && progressive && download->waitForDownload()) {
+                if (auto* completeStream = streamRWops(download)) loaded->music = Mix_LoadMUS_RW(completeStream, 1);
+            }
+#endif
+            if (!loaded->music) {
+                const std::string error = Mix_GetError();
+                if (download) download->check();
+                if (cached) { try { SongCache().erase(*api, track.id); } catch (...) {} }
+                throw std::runtime_error(aurore::getStr("app/playback_error", error));
+            }
+            return [this, track, cached, cacheFailed, loaded, download]() mutable {
+                if (suppressPlayback) {
+                    if (download) { download->cancel(); retiredStreams.push_back(std::move(download)); }
+                    refreshPlayer(); return;
+                }
+                music = std::exchange(loaded->music, nullptr);
+                stream = std::move(download);
+                musicFinished = false;
+                if (Mix_PlayMusic(music, 0) < 0) {
                     const std::string error = Mix_GetError();
-                    if (cacheEnabled) { try { SongCache().erase(*api, track.id); } catch (...) {} }
+                    if (cached) { try { SongCache().erase(*api, track.id); } catch (...) {} }
                     stop();
                     throw std::runtime_error(aurore::getStr("app/playback_error", error));
                 }
-                clock.resume();
+                if (stream) stream->setPlaybackPaused(false); else clock.resume();
                 if (lyricsScreen) reloadLyrics = true;
                 status->setText(aurore::getStr(cacheFailed ? "app/playback_cache_error" : "app/playback_started"));
                 refreshPlayer();
@@ -907,7 +1008,11 @@ class App : public aurore::Activity {
     }
     void handleRemote(const RemoteCommand& command) {
         remoteNotice.clear();
-        if (command.action == "toggle") { togglePause(); return; }
+        if (command.action == "toggle") {
+            if (music) togglePause();
+            else if (api && current < queue.size()) play(current);
+            return;
+        }
         if (command.action == "stop") { suppressPlayback = true; stop(); refreshPlayer(); return; }
         if (command.action == "previous") { if (current > 0) play(current - 1); return; }
         if (command.action == "next") { play(current + 1); return; }
@@ -928,15 +1033,15 @@ class App : public aurore::Activity {
             launch([this, query] {
                 auto body = Api::response(api->request("search3", {{"query", query}, {"artistCount", "0"}, {"albumCount", "0"}, {"songCount", "50"}}, salt()));
                 auto tracks = Api::entries(body.get(), "searchResult3", "song");
-                return [this, tracks] { remoteResults = tracks; remoteResultsSet = true; remoteView = aurore::getStr("app/songs"); };
+                return [this, tracks = std::move(tracks)]() mutable { remoteResults = std::move(tracks); remoteResultsSet = true; remoteView = aurore::getStr("app/songs"); };
             }, aurore::getStr("app/loading_songs"));
         } else if (command.action == "favorites" || command.action == "shuffle") {
             const bool shuffle = command.action == "shuffle";
             launch([this, shuffle] {
                 auto body = Api::response(api->request("getStarred2", {}, salt()));
                 auto tracks = Api::entries(body.get(), "starred2", "song");
-                return [this, tracks, shuffle] {
-                    favoriteTracks = tracks; remoteResults.assign(tracks.begin(), tracks.begin() + std::min<size_t>(50, tracks.size()));
+                return [this, tracks = std::move(tracks), shuffle]() mutable {
+                    favoriteTracks = std::move(tracks); remoteResults.assign(favoriteTracks.begin(), favoriteTracks.begin() + std::min<size_t>(50, favoriteTracks.size()));
                     remoteResultsSet = true; remoteView = aurore::getStr("app/favorite_songs");
                     if (shuffle) shuffleFavorites();
                 };
@@ -951,7 +1056,7 @@ class App : public aurore::Activity {
         auto root = jsonOwner(json_object());
         json_object_set_new(root.get(), "busy", json_boolean(job.valid()));
         json_object_set_new(root.get(), "playing", json_boolean(music != nullptr));
-        json_object_set_new(root.get(), "paused", json_boolean(music && Mix_PausedMusic()));
+        json_object_set_new(root.get(), "paused", json_boolean(music && paused));
         json_object_set_new(root.get(), "view", json_string((remoteResultsSet ? remoteView : heading->getFullText()).c_str()));
         json_object_set_new(root.get(), "notice", json_string(remoteNotice.c_str()));
         auto labels = json_object();
@@ -960,7 +1065,7 @@ class App : public aurore::Activity {
         json_object_set_new(root.get(), "labels", labels);
         if (!queue.empty()) {
             json_object_set_new(root.get(), "current", json_pack("{s:s,s:s,s:s}", "id", queue[current].id.c_str(), "title", queue[current].title.c_str(), "artist", artist(queue[current]).c_str()));
-            const auto clockText = playbackTime(clock.seconds()) + " / " + playbackTime(queue[current].duration);
+            const auto clockText = playbackTime(playbackMilliseconds() / 1000) + " / " + playbackTime(queue[current].duration);
             json_object_set_new(root.get(), "time", json_string(clockText.c_str()));
         }
         const auto& source = remoteResultsSet ? remoteResults : displayEntries;
@@ -976,11 +1081,12 @@ class App : public aurore::Activity {
         remote.stop(); suppressPlayback = true; stop();
         if (api) api->cancel();
         if (job.valid()) { job.wait(); try { job.get(); } catch (...) {} }
-        if (coverJob.valid()) { coverJob.wait(); try { coverJob.get(); } catch (...) {} }
+        waitCoverJobs();
+        retiredStreams.clear(); // Joins download threads before their Api goes away.
         api.reset();
         queue.clear(); current = 0;
         homeSections = {}; homeLoaded = false; homeSelectedRow = homeSelectedItem = 0;
-        favoriteAlbums.clear(); favoriteTracks.clear(); cachedAlbums.clear();
+        favoriteAlbums.clear(); favoriteTracks.clear(); favoritesLoaded = false; cachedAlbums.clear();
         playlists.clear(); playlistsLoaded = false; openedPlaylist = {}; playlistParentOffset = 0;
         searchAlbums.clear(); artistAlbums.clear(); albumQuery.clear(); artistCatalog = {}; songCatalog = {}; artistParentOffset = 0; selectedArtistId.clear(); openedAlbum = {}; selectedArtist.clear(); selectedAlbum.clear();
         searchCacheValid = false; albumOrder = 0; returnMode = LibraryMode::Home; returnOffset = 0;
@@ -1212,6 +1318,7 @@ public:
                 equalizer.setGains(preferences.equalizer);
                 Mix_SetPostMix(postMix, this);
             } else aurore::Logger::warning("Equalizer and waveform disabled: unsupported mixer output format");
+            Mix_HookMusicFinished([] { musicFinished = true; });
         }
         configure();
         applyRemote();
@@ -1267,18 +1374,33 @@ public:
             updateNavigation();
             refreshPlayer();
         }
-        if (music && !job.valid() && !Mix_PlayingMusic() && !Mix_PausedMusic()) {
+        retiredStreams.erase(std::remove_if(retiredStreams.begin(), retiredStreams.end(), [](const auto& old) { return old->finished(); }), retiredStreams.end());
+        if (stream && stream->takeCompletionFailure()) status->setText(aurore::getStr("app/playback_cache_error"));
+        if (music && !job.valid() && musicFinished.exchange(false)) {
+            std::string failure;
+            if (stream) {
+                try { stream->check(); }
+                catch (const std::exception& error) { failure = aurore::getStr("app/playback_error", localizedError(error)); }
+            }
             stop();
-            if (current + 1 < queue.size()) play(current + 1);
+            if (!failure.empty()) {
+                streamFailed = true;
+                status->setText(failure);
+                remoteNotice = failure;
+                aurore::Application::notify(failure);
+                refreshPlayer();
+            } else if (current + 1 < queue.size()) play(current + 1);
             else { refreshPlayer(); playerState->setText(aurore::getStr("app/finished")); }
         }
+        pollPause();
         if (reloadLyrics && !job.valid() && lyricsScreen) { reloadLyrics = false; loadLyrics(); }
+        const auto playbackTimeMs = playbackMilliseconds();
         if (lyricsScreen && !queue.empty()) {
             auto cached = coverCache.find("768:" + queue[current].coverArt);
-            lyricsScreen->update(queue[current], clock.milliseconds(), music != nullptr,
-                music && Mix_PausedMusic(), cached == coverCache.end() ? nullptr : &cached->second);
+            lyricsScreen->update(queue[current], playbackTimeMs, music != nullptr,
+                music && paused, cached == coverCache.end() ? nullptr : &cached->second.bytes);
         }
-        const auto elapsed = clock.seconds();
+        const auto elapsed = playbackTimeMs / 1000;
         if (elapsed != lastSecond) {
             lastSecond = elapsed;
             const auto duration = queue.empty() ? 0 : queue[current].duration;
@@ -1286,14 +1408,18 @@ public:
             progress->setWidthPercentage(duration > 0 ? std::min(100.0, 100.0 * elapsed / duration) : 0);
         }
     }
-    bool isBusy() const { return job.valid() || coverJob.valid(); }
+    bool isBusy() const { return job.valid() || !coverJobs.empty(); }
+#ifdef NAVIDROME_UI_TEST
+    size_t cachedCoverCount() const { return coverCache.size(); }
+#endif
     void shutdown() {
         remote.stop();
         if (api) api->cancel();
         if (job.valid()) { job.wait(); try { job.get(); } catch (...) {} }
-        if (coverJob.valid()) { coverJob.wait(); try { coverJob.get(); } catch (...) {} }
+        waitCoverJobs();
         stop();
-        if (audioReady) Mix_SetPostMix(nullptr, nullptr);
+        retiredStreams.clear();
+        if (audioReady) { Mix_SetPostMix(nullptr, nullptr); Mix_HookMusicFinished(nullptr); }
         Mix_CloseAudio(); Mix_Quit(); SDL_QuitSubSystem(SDL_INIT_AUDIO);
     }
 };

@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 g++ -std=c++17 -Wall -Wextra -Werror -Isrc tests/api_test.cpp -lcurl -ljansson -lmbedcrypto -o /tmp/api_test
-g++ -std=c++17 -Wall -Wextra -Werror -Isrc tests/overlay_test.cpp -lcurl -ljansson -lmbedcrypto -o /tmp/overlay_test
+g++ -std=c++17 -Wall -Wextra -Werror -Isrc tests/overlay_test.cpp overlay/source/mp3_validation.cpp -lcurl -ljansson -lmbedcrypto -o /tmp/overlay_test
+g++ -std=c++17 -Wall -Wextra -Werror -Isrc tests/stream_buffer_test.cpp -lcurl -ljansson -lmbedcrypto -pthread -o /tmp/stream_buffer_test
 python3 tests/run.py
 g++ -std=c++17 -Isrc -isystem vendor/aurore/library/include/aurore/extern tests/artwork_test.cpp -o /tmp/artwork_test
 /tmp/artwork_test
@@ -19,7 +20,7 @@ actual = subprocess.check_output(['zbarimg', '--quiet', '--raw', '/tmp/pairing-q
 assert actual == 'http://192.168.1.91:8080/#0123456789abcdef0123456789abcdef'
 print('QR scan round trip passed')
 PY
-g++ -std=c++17 -Wall -Wextra -Werror -Isrc tests/login_test.cpp -ljansson -o /tmp/login_test
+g++ -std=c++17 -Wall -Wextra -Werror -Isrc tests/login_test.cpp -ljansson -lcurl -o /tmp/login_test
 /tmp/login_test
 g++ -std=c++17 -isystem vendor/aurore/library/include/aurore/extern tests/font_test.cpp -o /tmp/font_test
 /tmp/font_test
@@ -28,7 +29,7 @@ g++ -std=c++17 -Wall -Wextra -Werror -Isrc tests/waveform_test.cpp -pthread -o /
 g++ -std=c++17 -Wall -Wextra -Werror -Isrc tests/lyric_emphasis_test.cpp -o /tmp/lyric_emphasis_test
 /tmp/lyric_emphasis_test
 
-g++ -std=c++17 -Wall -Wextra -Werror -Isrc tests/song_cache_test.cpp -lcurl -ljansson -lmbedcrypto -o /tmp/song_cache_test
+g++ -std=c++17 -Wall -Wextra -Werror -Isrc tests/song_cache_test.cpp -lcurl -ljansson -lmbedcrypto -pthread -o /tmp/song_cache_test
 /tmp/song_cache_test
 g++ -std=c++17 -Wall -Wextra -Werror -Isrc tests/lyrics_navigation_test.cpp -o /tmp/lyrics_navigation_test
 /tmp/lyrics_navigation_test

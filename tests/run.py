@@ -6,7 +6,17 @@ import threading
 import urllib.parse
 
 
+# Four silent MPEG-1 Layer III frames, 128 kbit/s at 44.1 kHz.
+SILENT_MP3 = (bytes.fromhex("fffb9000") + bytes(413)) * 4
+
+
 class Server(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"  # Keep-alive lets the client prove connection reuse.
+    requests = 0
+    gzipped = 0
+    connections = set()
+    overlay_retry_requests = 0
+
     def log_message(self, *_):
         pass  # Do not print authenticated request URLs.
 
@@ -18,6 +28,8 @@ class Server(http.server.BaseHTTPRequestHandler):
             self.send_error(401)
             return
         endpoint = url.path.removeprefix("/rest/").removesuffix(".view")
+        Server.requests += 1
+        Server.connections.add(self.client_address)
         status = 200
         body = {"subsonic-response": {"status": "ok"}}
         if endpoint == "getAlbumList2":
@@ -72,6 +84,8 @@ class Server(http.server.BaseHTTPRequestHandler):
                 self.send_error(400)
                 return
             body["subsonic-response"]["album"] = {"song": [{"id": "track", "title": "Track", "duration": 185, "suffix": "flac", "bitRate": 980, "samplingRate": 44100, "bitDepth": 24, "channelCount": 2}]}
+        elif endpoint == "connectionStats":
+            body["subsonic-response"].update(requests=Server.requests, connections=len(Server.connections), gzipped=Server.gzipped)
         elif endpoint == "denied":
             body = {"subsonic-response": {"status": "failed", "error": {"code": 40}}}
         elif endpoint == "getStarred2":
@@ -97,8 +111,22 @@ class Server(http.server.BaseHTTPRequestHandler):
         elif endpoint == "redirect":
             status = 302
         raw = json.dumps(body).encode()
+        gzipped = "gzip" in self.headers.get("Accept-Encoding", "") and endpoint not in ("stream", "getCoverArt", "malformed")
+        if gzipped:
+            import gzip
+            raw = gzip.compress(raw)
+            Server.gzipped += 1
         if endpoint == "stream":
             raw = b"fake mp3"
+            track = query.get("id")
+            if track == ["../../track /&"]:
+                raw = SILENT_MP3
+            elif track == ["overlay-retry"]:
+                Server.overlay_retry_requests += 1
+                error = {"subsonic-response": {"status": "failed", "error": {"code": 70}}}
+                raw = json.dumps(error).encode() if Server.overlay_retry_requests == 1 else SILENT_MP3
+            elif track == ["live-test"]:
+                raw = b"x" * (4 * 1024 * 1024)
         elif endpoint == "getCoverArt":
             import base64
             raw = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aZV8AAAAASUVORK5CYII=")
@@ -107,9 +135,23 @@ class Server(http.server.BaseHTTPRequestHandler):
         self.send_response(status)
         if status == 302:
             self.send_header("Location", "/must-not-follow")
+        if gzipped:
+            self.send_header("Content-Encoding", "gzip")
         self.send_header("Content-Length", str(len(raw)))
         self.end_headers()
-        self.wfile.write(raw)
+        if endpoint == "stream" and query.get("id") == ["live-test"]:
+            # Keep a response open to prove playback reads before completion.
+            import time
+            try:
+                prefix = 8192
+                self.wfile.write(raw[:prefix])
+                self.wfile.flush()
+                time.sleep(1)
+                self.wfile.write(raw[prefix:])
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+        else:
+            self.wfile.write(raw)
 
 
 with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Server) as server:
@@ -117,5 +159,6 @@ with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Server) as server:
     try:
         subprocess.run(["/tmp/api_test", f"http://127.0.0.1:{server.server_port}"], check=True)
         subprocess.run(["/tmp/overlay_test", f"http://127.0.0.1:{server.server_port}"], check=True)
+        subprocess.run(["/tmp/stream_buffer_test", f"http://127.0.0.1:{server.server_port}"], check=True)
     finally:
         server.shutdown()

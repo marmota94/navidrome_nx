@@ -6,6 +6,7 @@
 #include "audio_details.hpp"
 #include "catalog.hpp"
 #include <cassert>
+#include <thread>
 #include <iostream>
 
 template<class F> void fails(F fn) {
@@ -133,6 +134,17 @@ int main(int argc, char** argv) {
         Api api(config.get());
         assert(api.serverUrl() == argv[1] && api.userName() == "a user+&");
         Api::response(api.request("ping", {}, "fixed-salt", 64 * 1024));
+        auto stats = [&api] {
+            auto body = Api::response(api.request("connectionStats", {}, "fixed-salt"));
+            return std::array<json_int_t, 3>{json_integer_value(json_object_get(body.get(), "requests")),
+                json_integer_value(json_object_get(body.get(), "connections")), json_integer_value(json_object_get(body.get(), "gzipped"))};
+        };
+        const auto before = stats();
+        for (int i = 0; i < 5; ++i) Api::response(api.request("ping", {}, "fixed-salt"));
+        std::thread([&api] { Api::response(api.request("ping", {}, "fixed-salt")); }).join();
+        const auto after = stats();
+        // Sequential requests reuse an idle handle across threads, and JSON arrives gzipped.
+        assert(after[0] - before[0] == 7 && after[1] == before[1] && after[2] - before[2] == 7);
         auto artists = fetchCatalog(api, EntryKind::Artist, "dense & /", [] { return "fixed-salt"; });
         assert(artists.size() == 507 && artists.front().kind == EntryKind::Artist);
         sortEntries(artists, EntryKind::Artist, 0); assert(artists.front().id == "artist-506");

@@ -30,6 +30,11 @@ target_compile_definitions(navidrome_nx PRIVATE NAVIDROME_VERSION="${NAVIDROME_V
 target_include_directories(navidrome_nx PRIVATE src ${MIXER_INCLUDE_DIRS})
 target_link_directories(navidrome_nx PRIVATE ${MIXER_STATIC_LIBRARY_DIRS})
 target_link_libraries(navidrome_nx PRIVATE Aurore::aurore ${MUSIC_MIXER_LIBRARIES} jansson curl mbedtls mbedx509 mbedcrypto z)
+if(PLATFORM_SWITCH)
+    # Link-time optimization plus dropping unused sections shrinks the NRO.
+    target_compile_options(navidrome_nx PRIVATE -ffunction-sections -fdata-sections -flto=auto)
+    target_link_options(navidrome_nx PRIVATE -flto=auto -Wl,--gc-sections)
+endif()
 set(MERGED_RESOURCES ${CMAKE_BINARY_DIR}/resources)
 add_custom_target(navidrome_resources
     COMMAND ${CMAKE_COMMAND} -E remove_directory ${MERGED_RESOURCES}

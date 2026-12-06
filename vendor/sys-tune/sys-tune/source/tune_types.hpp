@@ -25,6 +25,7 @@ namespace tune {
     enum class EnqueueType : u8 {
         Front,
         Back,
+        BackResume,
     };
 
     struct CurrentStats : TuneCurrentStats {};

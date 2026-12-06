@@ -70,11 +70,21 @@ inline Entry readMetadata(const std::string& path, const std::string& root = Cac
     auto get = [&](const char* key) { const char* value = json_string_value(json_object_get(object.get(), key)); return std::string(value ? value : ""); };
     Entry result; result.id = get("id"); result.title = get("title"); result.artist = get("artist"); result.coverArt = get("coverArt"); result.duration = json_integer_value(json_object_get(object.get(), "duration")); return result;
 }
+bool playableMp3(const char* path);
+
 inline std::string cacheTrack(const Api& api, const Entry& entry, std::set<std::string>& protectedFiles, const std::string& root = CacheRoot) {
     ensureDirectory(root);
     const auto path = root + "/" + cacheKey(api, entry.id) + ".mp3";
     struct stat info{};
-    if (::stat(path.c_str(), &info) || !S_ISREG(info.st_mode) || info.st_size <= 0 || static_cast<size_t>(info.st_size) > TrackLimit) {
+    const bool exists = ::lstat(path.c_str(), &info) == 0;
+    if ((!exists && errno != ENOENT) || (exists && !S_ISREG(info.st_mode)))
+        throw std::runtime_error("Cannot open overlay cache entry");
+    if (!exists || info.st_size <= 0 || static_cast<size_t>(info.st_size) > TrackLimit || !playableMp3(path.c_str())) {
+        if (exists) {
+            if (protectedFiles.count(path)) throw std::runtime_error("Invalid cached track: clear the current queue to retry");
+            if (::unlink(path.c_str())) throw std::runtime_error("Cannot remove invalid cached track");
+            ::unlink((path + ".json").c_str());
+        }
         reserveCache(root, protectedFiles);
         const auto temp = path + ".part";
         auto file = std::unique_ptr<FILE, decltype(&std::fclose)>(std::fopen(temp.c_str(), "wb"), std::fclose);
@@ -82,8 +92,8 @@ inline std::string cacheTrack(const Api& api, const Entry& entry, std::set<std::
         try {
             api.request("stream", {{"id", entry.id}, {"format", "mp3"}, {"maxBitRate", "192"}}, salt(), TrackLimit, file.get());
             if (std::fflush(file.get()) || ::fsync(fileno(file.get()))) throw std::runtime_error("Cannot save downloaded track");
-            if (::fstat(fileno(file.get()), &info) || info.st_size <= 0) throw std::runtime_error("Empty track download");
             file.reset();
+            if (!playableMp3(temp.c_str())) throw std::runtime_error("Download did not contain playable MP3 audio");
             if (::rename(temp.c_str(), path.c_str())) throw std::runtime_error("Cannot finish downloaded track");
         } catch (...) { file.reset(); ::unlink(temp.c_str()); throw; }
     }
