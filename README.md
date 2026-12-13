@@ -262,10 +262,20 @@ entering or leaving the lyrics player.
 3. Scan the displayed QR code to open the browser remote and pair automatically,
    or open its URL and enter the displayed code manually.
 
-Controls include previous/next, play/pause, stop, song search, favorites, and
-Shuffle all. Audio plays on the Switch and the app must remain open. Navidrome
-credentials are never sent to the browser. Pairing changes when the app restarts
-or the remote is re-enabled. Disconnect clears the browser's saved pairing.
+Use **Home** to revisit albums, **Search** to find songs, artists and albums,
+and **Library** to browse favorites and Navidrome playlists. Swipe right on a
+song to add it to the end of the queue, or use its **More actions** menu for
+**Play Next**, **Add to Queue**, and **Play Now**. Playing an album or playlist
+starts a new queue. The remote prompts before replacing manually queued tracks.
+
+The mini-player stays available while browsing. Open **Up Next** to reorder
+tracks, undo the last queue edit when offered, clear upcoming tracks, or save
+the queue as a Navidrome playlist. Open the full player for synced lyrics,
+favorite controls, and seeking once the current track has buffered.
+
+Audio plays on the Switch and the app must remain open. Navidrome credentials
+are never sent to the browser. Pairing changes when the app restarts or the
+remote is re-enabled. Disconnect clears the browser's saved pairing.
 The remote uses local HTTP on port 8080; use trusted Wi-Fi and do not forward it
 to the internet. Guest-network isolation can prevent access.
 

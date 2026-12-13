@@ -9,6 +9,7 @@
 #include <chrono>
 #include <future>
 #include <functional>
+#include <iterator>
 #include <map>
 #include <set>
 #include <utility>
@@ -37,6 +38,23 @@ static std::string localizedError(const std::exception& error) {
 
 static std::string artist(const Entry& entry) {
     return entry.artist.empty() ? aurore::getStr("app/unknown_artist") : entry.artist;
+}
+
+static const char* remoteKind(EntryKind kind) {
+    switch (kind) {
+        case EntryKind::Album: return "album";
+        case EntryKind::Artist: return "artist";
+        case EntryKind::Playlist: return "playlist";
+        default: return "song";
+    }
+}
+
+static json_t* remoteEntry(const Entry& entry, const std::string& unknownArtist) {
+    return json_pack("{s:s,s:s,s:s,s:s,s:I,s:I,s:s,s:s,s:b}", "id", entry.id.c_str(), "title", entry.title.c_str(),
+        "artist", (entry.kind == EntryKind::Song && entry.artist.empty() ? unknownArtist : entry.artist).c_str(),
+        "kind", remoteKind(entry.kind), "duration", static_cast<json_int_t>(entry.duration),
+        "count", static_cast<json_int_t>(entry.songCount), "albumId", entry.albumId.c_str(),
+        "artistId", entry.artistId.c_str(), "starred", entry.starred);
 }
 
 static void fillRandomBytes(void* bytes, size_t size) {
@@ -106,13 +124,40 @@ class App : public aurore::Activity {
     std::string playerCoverId;
     LyricsScreen* lyricsScreen = nullptr;
     bool reloadLyrics = false, logoutRequested = false;
+    std::future<SongLyrics> lyricsJob;
+    std::string lyricsRequested, lyricsLoading, lyricsTrack, lyricsError;
+    SongLyrics currentLyrics;
+    std::shared_ptr<const RemoteDocument> remoteLyricsDocument;
+    size_t remoteLyricsRevision = 0;
     SettingsScreen* settingsScreen = nullptr;
     LoginScreen* loginScreen = nullptr;
     bool loginRequested = false, loginSavedRequested = false;
     RemoteServer remote;
     std::string remoteError, remoteNotice;
     std::vector<Entry> remoteResults;
-    bool remoteResultsSet = false, suppressPlayback = false;
+    std::vector<Entry> remoteFavoriteTracks;
+    struct RemoteParent { std::vector<Entry> entries; std::string title; std::optional<Entry> detail; };
+    std::optional<Entry> remoteDetail;
+    std::shared_ptr<const RemoteDocument> remoteArt, remoteDetailArt;
+    std::string remoteArtId, remoteDetailArtId;
+    size_t remoteArtRevision = 0;
+    std::vector<Entry> remoteRecent, remoteNewest;
+    bool remoteHomeLoaded = false, remoteMore = false;
+    json_int_t remoteOffset = 0;
+    std::deque<std::pair<std::string, std::string>> remoteReceipts;
+    std::string remoteReceipt, remoteReceiptAction;
+    std::deque<std::shared_ptr<const RemoteDocument>> remoteResultDocuments;
+    struct QueueUndo {
+        std::vector<Entry> tracks;
+        size_t position, expectedPosition;
+        json_int_t revision;
+    };
+    std::optional<QueueUndo> queueUndo;
+    std::map<std::string, bool> remoteStars;
+    std::vector<RemoteParent> remoteParents;
+    std::shared_ptr<const RemoteFavoritePages> remoteFavoritePages;
+    size_t remoteFavoriteRevision = 0;
+    bool remoteResultsSet = false, remoteInlineResults = true, suppressPlayback = false;
     std::string remoteView;
     std::chrono::steady_clock::time_point remotePublished{};
     aurore::Box *sidebar = nullptr, *library = nullptr;
@@ -153,6 +198,8 @@ class App : public aurore::Activity {
     NVGcolor accent, muted, panel;
     std::future<std::function<void()>> job;
     std::vector<Entry> queue;
+    json_int_t queueRevision = 0;
+    std::shared_ptr<const RemoteDocument> remoteQueueDocument;
     Mix_Music* music = nullptr;
     std::shared_ptr<StreamBuffer> stream;
     std::future<void> pauseJob;
@@ -176,6 +223,15 @@ class App : public aurore::Activity {
     void waitCoverJobs() {
         for (auto& cover : coverJobs) { cover.wait(); try { cover.get(); } catch (...) {} }
         coverJobs.clear(); coverRequests.clear();
+    }
+    void requestCover(const std::string& id, const std::string& key, bool hero) {
+        if (!api || coverJobs.size() >= CoverJobLimit || !coverRequests.insert(key).second) return;
+        coverJobs.push_back(std::async(std::launch::async, [this, id, key, hero] {
+            std::vector<char> bytes;
+            try { bytes = api->request("getCoverArt", {{"id", id}, {"size", hero ? "768" : "256"}}, salt(), 512 * 1024); }
+            catch (const std::exception&) {}
+            return std::make_pair(key, std::move(bytes));
+        }));
     }
     void pollCovers() {
         for (auto cover = coverJobs.begin(); cover != coverJobs.end();) {
@@ -213,13 +269,7 @@ class App : public aurore::Activity {
                     entry.bytes.clear();
                 return;
             }
-            if (!api || coverJobs.size() >= CoverJobLimit || !coverRequests.insert(key).second) return;
-            coverJobs.push_back(std::async(std::launch::async, [this, id, key, hero] {
-                std::vector<char> bytes;
-                try { bytes = api->request("getCoverArt", {{"id", id}, {"size", hero ? "768" : "256"}}, salt(), 512 * 1024); }
-                catch (const std::exception&) {}
-                return std::make_pair(key, std::move(bytes));
-            }));
+            requestCover(id, key, hero);
         };
         visit(playerCoverId, playerCover, true);
         for (const auto& target : coverTargets) visit(target.first, target.second, false);
@@ -343,6 +393,10 @@ class App : public aurore::Activity {
             trackTitle->setText(queue[current].title);
             trackArtist->setText(artist(queue[current]));
             queueInfo->setText(aurore::getStr("app/queue_position", current + 1, queue.size()));
+        } else {
+            trackTitle->setText(aurore::getStr("app/choose_music"));
+            trackArtist->setText(aurore::getStr("app/choose_track"));
+            queueInfo->setText(aurore::getStr("app/no_track"));
         }
         for (const auto& row : trackRows) {
             const bool active = playing && row.first == queue[current].id;
@@ -437,7 +491,7 @@ class App : public aurore::Activity {
             if (entry.kind == EntryKind::Artist) loadArtist(entry);
             else if (entry.kind == EntryKind::Album) { selectedAlbum = entry.id; loadAlbum(entry); }
             else if (entry.kind == EntryKind::Playlist) loadPlaylist(entry);
-            else { queue = *tracks; play(i); }
+            else { setQueue(*tracks); play(i); }
         };
         aurore::View* focus = nullptr;
         const bool flow = libraryView() == LibraryView::CoverFlow;
@@ -577,7 +631,7 @@ class App : public aurore::Activity {
                     if (job.valid()) return true;
                     homeSelectedRow = section; homeSelectedItem = item;
                     if (entry.kind == EntryKind::Album) loadAlbum(entry);
-                    else { queue = *tracks; play(item); }
+                    else { setQueue(*tracks); play(item); }
                     return true;
                 });
                 rail->addCard(card); cards[section].push_back(card);
@@ -806,8 +860,41 @@ class App : public aurore::Activity {
             };
         }, aurore::getStr("app/opening_playlist", playlist.title));
     }
+    void requestLyrics(const std::string& id) {
+        if (id == lyricsTrack && !lyricsError.empty()) lyricsTrack.clear();
+        lyricsRequested = id;
+    }
+    void pollLyrics() {
+        if (lyricsJob.valid() && lyricsJob.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
+            SongLyrics result;
+            std::string error;
+            try { result = lyricsJob.get(); }
+            catch (const std::exception& failure) { error = localizedError(failure); }
+            if (current < queue.size() && queue[current].id == lyricsLoading) {
+                lyricsTrack = lyricsLoading;
+                currentLyrics = std::move(result);
+                lyricsError = std::move(error);
+                remoteLyricsDocument.reset();
+                if (lyricsScreen) lyricsScreen->setLyrics(currentLyrics, lyricsError);
+            }
+        }
+        if (!api || lyricsJob.valid() || current >= queue.size()) return;
+        const auto& track = queue[current];
+        if (lyricsRequested != track.id || lyricsTrack == track.id) return;
+        lyricsLoading = track.id;
+        lyricsJob = std::async(std::launch::async, [this, track] {
+            SongLyrics lines;
+            try { auto body = Api::response(api->request("getLyricsBySongId", {{"id", track.id}}, salt(), 256 * 1024)); lines = Api::lyrics(body.get()); }
+            catch (const std::exception&) {} // Older servers may only support artist/title lookup.
+            if (lines.empty()) {
+                auto body = Api::response(api->request("getLyrics", {{"artist", track.artist}, {"title", track.title}}, salt(), 256 * 1024));
+                lines = Api::lyrics(body.get());
+            }
+            return lines;
+        });
+    }
     void loadLyrics() {
-        if (job.valid() || queue.empty()) return;
+        if (job.valid() || current >= queue.size()) return;
         const auto track = queue[current];
         if (!lyricsScreen) {
             lyricsScreen = new LyricsScreen([this] { togglePause(); },
@@ -818,18 +905,8 @@ class App : public aurore::Activity {
             lyricsScreen->focusLyrics();
         }
         lyricsScreen->setTrack(track);
-        launch([this, track] {
-            SongLyrics lines;
-            try { auto body = Api::response(api->request("getLyricsBySongId", {{"id", track.id}}, salt(), 256 * 1024)); lines = Api::lyrics(body.get()); }
-            catch (const std::exception&) {} // Older servers may only support artist/title lookup.
-            if (lines.empty()) {
-                auto body = Api::response(api->request("getLyrics", {{"artist", track.artist}, {"title", track.title}}, salt(), 256 * 1024));
-                lines = Api::lyrics(body.get());
-            }
-            return [this, track, lines] {
-                if (lyricsScreen && queue[current].id == track.id) lyricsScreen->setLyrics(lines);
-            };
-        }, aurore::getStr("app/loading_lyrics"));
+        requestLyrics(track.id);
+        if (lyricsTrack == track.id) lyricsScreen->setLyrics(currentLyrics, lyricsError);
     }
     void stop() {
         waveform.setState(WaveformState::Stopped);
@@ -841,6 +918,15 @@ class App : public aurore::Activity {
         paused = requestedMixerPause = false;
         streamFailed = false;
         clock.reset();
+    }
+    void queueChanged() {
+        ++queueRevision;
+        remoteQueueDocument.reset();
+    }
+    void setQueue(std::vector<Entry> tracks) {
+        queue = std::move(tracks);
+        current = 0;
+        queueChanged();
     }
     void play(size_t index) {
         if (!audioReady) { status->setText(aurore::getStr("app/audio_error")); return; }
@@ -929,7 +1015,7 @@ class App : public aurore::Activity {
     void shuffleFavorites() {
         if (job.valid() || favoriteTracks.empty()) return;
         uint32_t seed; fillRandomBytes(&seed, sizeof(seed)); std::mt19937 generator(seed);
-        queue = shuffledFavorites(favoriteTracks, generator); play(0);
+        setQueue(shuffledFavorites(favoriteTracks, generator)); play(0);
     }
     void promptSearch() {
         if (job.valid() || !isCollection(mode)) return;
@@ -1006,7 +1092,130 @@ class App : public aurore::Activity {
             [this] { removeSavedLogin(); logoutRequested = true; }, api ? api->serverUrl() : "", api ? api->userName() : "", updater, [this] { return job.valid(); });
         aurore::Application::pushActivity(settingsScreen);
     }
+    void rememberQueue() {
+        queueUndo = QueueUndo{queue, current, current, queueRevision + 1};
+    }
+    bool canUndoQueue() const {
+        return queueUndo && queueUndo->revision == queueRevision && queueUndo->expectedPosition == current
+            && (!music || (current < queue.size() && queueUndo->position < queueUndo->tracks.size()
+                && queue[current].id == queueUndo->tracks[queueUndo->position].id));
+    }
+    void restoreQueueCover() {
+        const auto art = current < queue.size() ? queue[current].coverArt : "";
+        if (playerCoverId != art) { playerCoverId = art; playerCover->clear(); }
+    }
+    void addRemoteTracks(std::vector<Entry> tracks, bool next) {
+        if (tracks.empty()) return;
+        rememberQueue();
+        const auto offset = next && !queue.empty() ? current + 1 : queue.size();
+        for (auto& track : tracks) track.queuedManually = true;
+        queue.insert(queue.begin() + offset, std::make_move_iterator(tracks.begin()), std::make_move_iterator(tracks.end()));
+        restoreQueueCover();
+        queueChanged();
+        refreshPlayer();
+    }
+    void applyRemoteSong(Entry track, const std::string& action) {
+        if (action != "play_now") { addRemoteTracks({std::move(track)}, action == "play_next"); return; }
+        if (!audioReady) { remoteNotice = aurore::getStr("app/audio_error"); return; }
+        if (current < queue.size() && queue[current].id == track.id) { play(current); return; }
+        const auto index = queue.empty() ? 0 : current + (music ? 1 : 0);
+        queue.insert(queue.begin() + index, std::move(track));
+        queueChanged();
+        play(index);
+    }
+    void completeRemoteReceipt() {
+        if (remoteReceipt.empty()) return;
+        if (remoteNotice.empty() && (remoteReceiptAction == "search" || remoteReceiptAction == "library" || remoteReceiptAction == "open")) {
+            auto result = jsonOwner(json_object());
+            publishRemoteResults(result.get());
+            std::unique_ptr<char, decltype(&std::free)> encoded(json_dumps(result.get(), JSON_COMPACT), std::free);
+            if (encoded) {
+                remoteResultDocuments.push_back(std::make_shared<RemoteDocument>(RemoteDocument{
+                    "/api/result/" + remoteReceipt, encoded.get()}));
+                if (remoteResultDocuments.size() > 6) remoteResultDocuments.pop_front();
+            }
+        }
+        remoteReceipts.emplace_back(std::move(remoteReceipt), remoteNotice);
+        remoteReceipt.clear();
+        if (remoteReceipts.size() > 32) remoteReceipts.pop_front();
+    }
+    void editQueue(const RemoteCommand& command) {
+        if (command.revision != queueRevision || (queue.empty() && command.action != "queue_undo")) {
+            remoteNotice = aurore::getStr("app/remote_queue_changed");
+            return;
+        }
+        if (command.action == "queue_undo") {
+            if (!canUndoQueue()) { remoteNotice = aurore::getStr("app/remote_queue_changed"); return; }
+            const auto before = current < queue.size() ? queue[current].id : "";
+            queue = std::move(queueUndo->tracks);
+            current = queueUndo->position;
+            if (lyricsScreen && current < queue.size() && queue[current].id != before) loadLyrics();
+            queueUndo.reset();
+            restoreQueueCover();
+            queueChanged();
+            refreshPlayer();
+            return;
+        }
+        if (command.action == "queue_save") {
+            std::vector<std::pair<std::string, std::string>> params{{"name", command.value}};
+            for (const auto& track : queue) params.emplace_back("songId", track.id);
+            launch([this, params = std::move(params)] {
+                api->createPlaylist(params, salt());
+                return [] {};
+            }, aurore::getStr("app/playlists"));
+            return;
+        }
+        if (command.action == "queue_clear") {
+            if (current + 1 == queue.size()) return;
+            rememberQueue();
+            queue.erase(queue.begin() + current + 1, queue.end());
+            queueChanged();
+            refreshPlayer();
+            return;
+        }
+        if (command.position >= static_cast<json_int_t>(queue.size())) {
+            remoteNotice = aurore::getStr("app/remote_queue_changed");
+            return;
+        }
+        const auto index = static_cast<size_t>(command.position);
+        if (command.action == "queue_play") { play(index); return; }
+        if (command.action == "queue_remove") {
+            if (index == current && music) {
+                remoteNotice = aurore::getStr("app/remote_queue_changed");
+                return;
+            }
+            const bool removingCurrent = index == current;
+            rememberQueue();
+            queue.erase(queue.begin() + index);
+            if (index < current || (removingCurrent && current > 0 && current == queue.size())) --current;
+            if (removingCurrent) {
+                playerCoverId = queue.empty() ? "" : queue[current].coverArt;
+                playerCover->clear();
+                if (lyricsScreen && queue.empty()) { lyricsScreen->setTrack({}); lyricsScreen->setLyrics({}); }
+                else if (lyricsScreen) loadLyrics();
+            }
+        } else {
+            const bool up = command.action == "queue_up";
+            if (command.action != "queue_move" && ((up && index == 0) || (!up && index + 1 == queue.size()))) return;
+            const auto destination = command.action == "queue_move" ? static_cast<size_t>(command.destination)
+                : up ? index - 1 : index + 1;
+            if (destination >= queue.size() || index == destination) return;
+            rememberQueue();
+            if (index < destination) std::rotate(queue.begin() + index, queue.begin() + index + 1, queue.begin() + destination + 1);
+            else std::rotate(queue.begin() + destination, queue.begin() + index, queue.begin() + index + 1);
+            if (current == index) current = destination;
+            else if (index < current && current <= destination) --current;
+            else if (destination <= current && current < index) ++current;
+        }
+        queueUndo->expectedPosition = current;
+        queueChanged();
+        refreshPlayer();
+    }
     void handleRemote(const RemoteCommand& command) {
+        if (command.action == "lyrics") {
+            if (current < queue.size() && queue[current].id == command.value) requestLyrics(command.value);
+            return;
+        }
         remoteNotice.clear();
         if (command.action == "toggle") {
             if (music) togglePause();
@@ -1016,37 +1225,305 @@ class App : public aurore::Activity {
         if (command.action == "stop") { suppressPlayback = true; stop(); refreshPlayer(); return; }
         if (command.action == "previous") { if (current > 0) play(current - 1); return; }
         if (command.action == "next") { play(current + 1); return; }
+        if (command.action == "browse_back") {
+            if (!remoteParents.empty()) {
+                remoteResults = std::move(remoteParents.back().entries);
+                remoteView = std::move(remoteParents.back().title);
+                remoteDetail = std::move(remoteParents.back().detail);
+                remoteParents.pop_back();
+            }
+            return;
+        }
         if (!api) { configure(); if (!api) return; }
-        if (command.action == "play") {
-            for (const auto* source : {&remoteResults, &displayEntries, &favoriteTracks, &queue}) {
+        if (command.action.rfind("queue_", 0) == 0) { editQueue(command); return; }
+        if (command.checkedRevision && command.revision != queueRevision) {
+            remoteNotice = aurore::getStr("app/remote_queue_changed");
+            return;
+        }
+        if (command.action == "seek") {
+            if (!music || current >= queue.size() || queue[current].id != command.value
+                || command.position / 1000 >= queue[current].duration || (stream && stream->size() < 0)
+                || Mix_SetMusicPosition(command.position / 1000.0) != 0) {
+                remoteNotice = aurore::getStr("app/remote_seek_error");
+                return;
+            }
+            if (stream) stream->seekPlaybackClock(command.position); else clock.seek(command.position);
+            return;
+        }
+        if (command.action == "star" || command.action == "unstar") {
+            launch([this, command] {
+                Api::response(api->request(command.action, {{"id", command.value}}, salt()));
+                return [this, command] {
+                    remoteStars[command.value] = command.action == "star";
+                    remoteFavoritePages.reset();
+                    favoritesLoaded = false;
+                };
+            }, aurore::getStr("app/starred"));
+            return;
+        }
+        if (command.action == "home") {
+            launch([this] {
+                auto albums = [this](const char* type) {
+                    auto body = Api::response(api->request("getAlbumList2", {{"type", type}, {"size", "12"}}, salt()));
+                    return Api::entries(body.get(), "albumList2", "album");
+                };
+                auto recent = albums("recent");
+                auto newest = albums("newest");
+                return [this, recent = std::move(recent), newest = std::move(newest)]() mutable {
+                    remoteRecent = std::move(recent);
+                    remoteNewest = std::move(newest);
+                    remoteHomeLoaded = true;
+                };
+            }, aurore::getStr("app/play_again"));
+            return;
+        }
+        if (command.action == "library") {
+            remoteInlineResults = command.receipt.empty();
+            launch([this, command] {
+                std::vector<Entry> entries;
+                if (command.kind == "playlist") {
+                    auto body = Api::response(api->request("getPlaylists", {}, salt()));
+                    entries = Api::entries(body.get(), "playlists", "playlist");
+                    sortEntries(entries, EntryKind::Playlist, 0);
+                } else {
+                    const bool albums = command.kind == "album";
+                    auto body = Api::response(api->request(albums ? "getAlbumList2" : "search3", albums
+                        ? std::vector<std::pair<std::string, std::string>>{{"type", "alphabeticalByName"}, {"size", "50"}, {"offset", std::to_string(command.position)}}
+                        : std::vector<std::pair<std::string, std::string>>{{"query", ""}, {"artistCount", "50"}, {"artistOffset", std::to_string(command.position)}, {"albumCount", "0"}, {"songCount", "0"}}, salt()));
+                    entries = Api::entries(body.get(), albums ? "albumList2" : "searchResult3", command.kind.c_str());
+                }
+                return [this, command, entries = std::move(entries)]() mutable {
+                    remoteMore = command.kind != "playlist" && entries.size() == 50;
+                    remoteOffset = command.position;
+                    remoteResults = std::move(entries);
+                    remoteView = aurore::getStr(command.kind == "album" ? "app/albums" : command.kind == "artist" ? "app/artists" : "app/playlists");
+                    remoteResultsSet = true;
+                    remoteDetail.reset();
+                    remoteParents.clear();
+                };
+            }, aurore::getStr("app/wait"));
+            return;
+        }
+        if (command.action == "collection") {
+            auto apply = [this, command](std::vector<Entry> tracks) {
+                if (command.checkedRevision && command.revision != queueRevision) {
+                    remoteNotice = aurore::getStr("app/remote_queue_changed");
+                    return;
+                }
+                if (command.mode == "next" || command.mode == "append") {
+                    addRemoteTracks(std::move(tracks), command.mode == "next");
+                } else if (!tracks.empty()) {
+                    if (command.mode == "shuffle") {
+                        uint32_t seed; fillRandomBytes(&seed, sizeof(seed)); std::mt19937 generator(seed);
+                        tracks = shuffledFavorites(std::move(tracks), generator);
+                    }
+                    setQueue(std::move(tracks));
+                    play(0);
+                }
+            };
+            if (remoteDetail && remoteDetail->id == command.value && remoteKind(remoteDetail->kind) == command.kind) {
+                apply(remoteResults);
+            } else {
+                launch([this, command, apply] {
+                    const bool album = command.kind == "album";
+                    auto body = Api::response(api->request(album ? "getAlbum" : "getPlaylist", {{"id", command.value}}, salt(), 8 * 1024 * 1024));
+                    auto tracks = Api::entries(body.get(), album ? "album" : "playlist", album ? "song" : "entry");
+                    return [apply, tracks = std::move(tracks)]() mutable { apply(std::move(tracks)); };
+                }, aurore::getStr("app/wait"));
+            }
+            return;
+        }
+        if (command.action == "play_now" || command.action == "play_next" || command.action == "enqueue") {
+            for (const auto* source : {&remoteResults, &remoteFavoriteTracks, &queue, &displayEntries, &favoriteTracks}) {
+                const auto found = std::find_if(source->begin(), source->end(), [&](const Entry& entry) {
+                    return entry.kind == EntryKind::Song && entry.id == command.value;
+                });
+                if (found != source->end()) { applyRemoteSong(*found, command.action); return; }
+            }
+            launch([this, command] {
+                auto body = Api::response(api->request("getSong", {{"id", command.value}}, salt()));
+                auto track = Api::entry(json_object_get(body.get(), "song"), EntryKind::Song);
+                return [this, command, track = std::move(track)]() mutable { applyRemoteSong(std::move(track), command.action); };
+            }, aurore::getStr("app/wait"));
+            return;
+        }
+        if (command.action == "play" || command.action == "play_favorite") {
+            const bool favorite = command.action == "play_favorite";
+            for (const auto* source : {&remoteFavoriteTracks, &remoteResults, &displayEntries, &favoriteTracks, &queue}) {
+                if (favorite && source != &remoteFavoriteTracks) break;
+                if (command.action == "play" && source == &remoteFavoriteTracks) continue;
                 const auto found = std::find_if(source->begin(), source->end(), [&](const Entry& entry) { return entry.kind == EntryKind::Song && entry.id == command.value; });
                 if (found != source->end()) {
-                    if (source != &queue) queue = *source;
-                    const auto selected = std::find_if(queue.begin(), queue.end(), [&](const Entry& entry) { return entry.id == command.value; });
-                    play(static_cast<size_t>(std::distance(queue.begin(), selected))); return;
+                    if (source == &queue) play(static_cast<size_t>(std::distance(queue.cbegin(), found)));
+                    else {
+                        std::vector<Entry> tracks;
+                        std::copy_if(source->begin(), source->end(), std::back_inserter(tracks), [](const Entry& entry) { return entry.kind == EntryKind::Song; });
+                        const auto selected = std::find_if(tracks.begin(), tracks.end(), [&](const Entry& entry) { return entry.id == command.value; });
+                        const auto index = static_cast<size_t>(std::distance(tracks.begin(), selected));
+                        setQueue(std::move(tracks));
+                        play(index);
+                    }
+                    return;
                 }
             }
             remoteNotice = aurore::getStr("app/remote_unknown_song"); return;
         }
         if (command.action == "search") {
+            remoteInlineResults = command.receipt.empty();
             const auto query = command.value;
-            launch([this, query] {
-                auto body = Api::response(api->request("search3", {{"query", query}, {"artistCount", "0"}, {"albumCount", "0"}, {"songCount", "50"}}, salt()));
-                auto tracks = Api::entries(body.get(), "searchResult3", "song");
-                return [this, tracks = std::move(tracks)]() mutable { remoteResults = std::move(tracks); remoteResultsSet = true; remoteView = aurore::getStr("app/songs"); };
-            }, aurore::getStr("app/loading_songs"));
+            const auto type = command.searchType;
+            const auto loading = type == "artist" ? aurore::getStr("app/loading_artists")
+                : type == "album" ? aurore::getStr("app/loading_albums") : aurore::getStr("app/loading_songs");
+            launch([this, query, type] {
+                auto body = Api::response(api->request("search3", {{"query", query},
+                    {"artistCount", type == "artist" || type == "all" ? "50" : "0"},
+                    {"albumCount", type == "album" || type == "all" ? "50" : "0"},
+                    {"songCount", type == "song" || type == "all" ? "50" : "0"}}, salt()));
+                std::vector<Entry> results;
+                for (const auto* kind : {"song", "artist", "album"}) {
+                    if (type != "all" && type != kind) continue;
+                    auto entries = Api::entries(body.get(), "searchResult3", kind);
+                    results.insert(results.end(), std::make_move_iterator(entries.begin()), std::make_move_iterator(entries.end()));
+                }
+                return [this, type, results = std::move(results)]() mutable {
+                    remoteResults = std::move(results); remoteResultsSet = true;
+                    remoteView = type == "artist" ? aurore::getStr("app/artists")
+                        : type == "album" ? aurore::getStr("app/albums") : aurore::getStr("app/songs");
+                    remoteDetail.reset();
+                    remoteMore = false;
+                    remoteOffset = 0;
+                    remoteParents.clear();
+                };
+            }, loading);
+        } else if (command.action == "open") {
+            const auto found = std::find_if(remoteResults.begin(), remoteResults.end(), [&](const Entry& entry) {
+                return entry.id == command.value && entry.kind != EntryKind::Song;
+            });
+            const auto kind = command.kind.empty() && found != remoteResults.end() ? std::string(remoteKind(found->kind)) : command.kind;
+            if (kind.empty()) { remoteNotice = aurore::getStr("app/remote_unknown_song"); return; }
+            const bool keepParent = command.receipt.empty();
+            remoteInlineResults = keepParent;
+            launch([this, id = command.value, kind, keepParent] {
+                const bool isArtist = kind == "artist", isPlaylist = kind == "playlist";
+                auto body = Api::response(api->request(isArtist ? "getArtist" : isPlaylist ? "getPlaylist" : "getAlbum",
+                    {{"id", id}}, salt(), 8 * 1024 * 1024));
+                auto info = Api::entry(json_object_get(body.get(), kind.c_str()),
+                    isArtist ? EntryKind::Artist : isPlaylist ? EntryKind::Playlist : EntryKind::Album);
+                auto results = Api::entries(body.get(), kind.c_str(), isArtist ? "album" : isPlaylist ? "entry" : "song");
+                if (!isArtist) for (auto& track : results) if (track.coverArt.empty()) track.coverArt = info.coverArt;
+                return [this, keepParent, info = std::move(info), results = std::move(results)]() mutable {
+                    if (keepParent) remoteParents.push_back({std::move(remoteResults), std::move(remoteView), std::move(remoteDetail)});
+                    remoteView = info.title;
+                    remoteDetail = std::move(info);
+                    remoteResults = std::move(results);
+                    remoteResultsSet = true;
+                };
+            }, aurore::getStr("app/wait"));
         } else if (command.action == "favorites" || command.action == "shuffle") {
             const bool shuffle = command.action == "shuffle";
-            launch([this, shuffle] {
-                auto body = Api::response(api->request("getStarred2", {}, salt()));
+            const auto unknownArtist = aurore::getStr("app/unknown_artist");
+            launch([this, shuffle, unknownArtist, command] {
+                auto body = Api::response(api->request("getStarred2", {}, salt(), 8 * 1024 * 1024));
                 auto tracks = Api::entries(body.get(), "starred2", "song");
-                return [this, tracks = std::move(tracks), shuffle]() mutable {
-                    favoriteTracks = std::move(tracks); remoteResults.assign(favoriteTracks.begin(), favoriteTracks.begin() + std::min<size_t>(50, favoriteTracks.size()));
-                    remoteResultsSet = true; remoteView = aurore::getStr("app/favorite_songs");
-                    if (shuffle) shuffleFavorites();
+                auto favorites = std::make_shared<RemoteFavoritePages>();
+                constexpr size_t pageSize = 50;
+                for (size_t start = 0; start < tracks.size(); start += pageSize) {
+                    auto page = jsonOwner(json_array());
+                    for (size_t i = start; i < std::min(start + pageSize, tracks.size()); ++i) {
+                        if (json_array_append_new(page.get(), remoteEntry(tracks[i], unknownArtist)) != 0) throw std::bad_alloc();
+                    }
+                    std::unique_ptr<char, decltype(&std::free)> encoded(json_dumps(page.get(), JSON_COMPACT), std::free);
+                    if (!encoded) throw std::bad_alloc();
+                    favorites->pages.emplace_back(encoded.get());
+                }
+                return [this, tracks = std::move(tracks), favorites = std::move(favorites), shuffle, command]() mutable {
+                    favoriteTracks = tracks; remoteFavoriteTracks = std::move(tracks);
+                    favorites->path = "/api/favorites/" + std::to_string(++remoteFavoriteRevision) + "/";
+                    if (!remoteFavoritePages || remoteFavoritePages->pages != favorites->pages)
+                        remoteFavoritePages = std::move(favorites);
+                    if (shuffle && command.checkedRevision && command.revision != queueRevision)
+                        remoteNotice = aurore::getStr("app/remote_queue_changed");
+                    else if (shuffle) shuffleFavorites();
                 };
             }, aurore::getStr("app/loading_favorites"));
         }
+    }
+    void publishLyrics(json_t* state, const std::string& id, long long elapsedMs) {
+        if (id != lyricsTrack) {
+            if (id == lyricsRequested) json_object_set_new(state, "lyrics", json_pack("{s:s}", "status", "loading"));
+            return;
+        }
+        if (currentLyrics.empty()) {
+            json_object_set_new(state, "lyrics", json_pack("{s:s}", "status", lyricsError.empty() ? "unavailable" : "error"));
+            return;
+        }
+        if (!remoteLyricsDocument) {
+            auto lines = jsonOwner(json_array());
+            for (const auto& line : currentLyrics.lines)
+                json_array_append_new(lines.get(), json_string(line.text.c_str()));
+            std::unique_ptr<char, decltype(&std::free)> encoded(json_dumps(lines.get(), JSON_COMPACT), std::free);
+            if (!encoded) {
+                json_object_set_new(state, "lyrics", json_pack("{s:s}", "status", "error"));
+                return;
+            }
+            remoteLyricsDocument = std::make_shared<RemoteDocument>(RemoteDocument{
+                "/api/lyrics/" + std::to_string(++remoteLyricsRevision), encoded.get()});
+        }
+        json_object_set_new(state, "lyrics", json_pack("{s:s,s:s,s:i}", "status", "ready",
+            "path", remoteLyricsDocument->path.c_str(), "activeLine", music ? currentLyrics.activeLine(elapsedMs) : -1));
+    }
+    void publishQueue(json_t* state) {
+        if (!queue.empty() && !remoteQueueDocument) {
+            auto tracks = jsonOwner(json_array());
+            const auto unknownArtist = aurore::getStr("app/unknown_artist");
+            for (const auto& track : queue) json_array_append_new(tracks.get(), remoteEntry(track, unknownArtist));
+            std::unique_ptr<char, decltype(&std::free)> encoded(json_dumps(tracks.get(), JSON_COMPACT), std::free);
+            if (encoded) remoteQueueDocument = std::make_shared<RemoteDocument>(RemoteDocument{
+                "/api/queue/" + std::to_string(queueRevision), encoded.get()});
+        }
+        const bool manual = current + 1 < queue.size() &&
+            std::any_of(queue.begin() + current + 1, queue.end(), [](const Entry& entry) { return entry.queuedManually; });
+        json_object_set_new(state, "queue", json_pack("{s:I,s:I,s:I,s:s,s:b,s:b}",
+            "revision", queueRevision, "position", static_cast<json_int_t>(current),
+            "count", static_cast<json_int_t>(queue.size()), "path", remoteQueueDocument ? remoteQueueDocument->path.c_str() : "",
+            "manual", manual, "undo", canUndoQueue()));
+    }
+    void prepareRemoteArt(const std::string& id, bool hero, std::string& previous,
+        std::shared_ptr<const RemoteDocument>& document) {
+        if (previous != id) { previous = id; document.reset(); }
+        if (id.empty() || document) return;
+        const auto key = std::string(hero ? "768:" : "256:") + id;
+        auto cached = coverCache.find(key);
+        if (cached == coverCache.end()) { requestCover(id, key, hero); return; }
+        const auto& bytes = cached->second.bytes;
+        if (bytes.size() < 8) return;
+        const auto* data = reinterpret_cast<const unsigned char*>(bytes.data());
+        const char* type = data[0] == 0xff && data[1] == 0xd8 ? "image/jpeg"
+            : data[0] == 0x89 && std::memcmp(data + 1, "PNG\r\n\x1a\n", 7) == 0 ? "image/png"
+            : std::memcmp(data, "RIFF", 4) == 0 && bytes.size() >= 12 && std::memcmp(data + 8, "WEBP", 4) == 0 ? "image/webp" : nullptr;
+        if (type) document = std::make_shared<RemoteDocument>(RemoteDocument{
+            "/api/art/" + std::to_string(++remoteArtRevision), std::string(bytes.begin(), bytes.end()), type});
+    }
+    void publishRemoteResults(json_t* root, bool includeEntries = true) {
+        const auto unknownArtist = aurore::getStr("app/unknown_artist");
+        if (remoteDetail) {
+            auto detail = remoteEntry(*remoteDetail, unknownArtist);
+            if (remoteDetailArt && remoteDetailArtId == remoteDetail->coverArt)
+                json_object_set_new(detail, "art", json_string(remoteDetailArt->path.c_str()));
+            json_object_set_new(root, "detail", detail);
+        }
+        json_object_set_new(root, "offset", json_integer(remoteOffset));
+        json_object_set_new(root, "more", json_boolean(remoteMore));
+        if (!includeEntries) return;
+        const auto& source = remoteResultsSet ? remoteResults : displayEntries;
+        auto songs = json_array();
+        auto collections = json_array();
+        for (const auto& entry : source) {
+            if (entry.kind == EntryKind::Song) json_array_append_new(songs, remoteEntry(entry, unknownArtist));
+            else if (remoteResultsSet) json_array_append_new(collections, remoteEntry(entry, unknownArtist));
+        }
+        json_object_set_new(root, "songs", songs);
+        json_object_set_new(root, "collections", collections);
     }
     void publishRemote() {
         if (!remote.running()) return;
@@ -1059,38 +1536,76 @@ class App : public aurore::Activity {
         json_object_set_new(root.get(), "paused", json_boolean(music && paused));
         json_object_set_new(root.get(), "view", json_string((remoteResultsSet ? remoteView : heading->getFullText()).c_str()));
         json_object_set_new(root.get(), "notice", json_string(remoteNotice.c_str()));
+        json_object_set_new(root.get(), "canBrowseBack", json_boolean(!remoteParents.empty()));
+        json_object_set_new(root.get(), "empty", json_boolean(remoteResultsSet && remoteResults.empty()));
+        json_object_set_new(root.get(), "songsLoaded", json_boolean(remoteResultsSet));
+        publishQueue(root.get());
+        const auto unknownArtist = aurore::getStr("app/unknown_artist");
+        auto asJson = [&](const std::vector<Entry>& entries) {
+            auto array = json_array();
+            for (const auto& entry : entries) json_array_append_new(array, remoteEntry(entry, unknownArtist));
+            return array;
+        };
+        if (remoteHomeLoaded) json_object_set_new(root.get(), "home", json_pack("{s:o,s:o}",
+            "recent", asJson(remoteRecent), "newest", asJson(remoteNewest)));
+        prepareRemoteArt(remoteDetail ? remoteDetail->coverArt : "", false, remoteDetailArtId, remoteDetailArt);
+        prepareRemoteArt(current < queue.size() ? queue[current].coverArt : "", true, remoteArtId, remoteArt);
+        auto receipts = json_object();
+        for (const auto& [id, error] : remoteReceipts)
+            json_object_set_new(receipts, id.c_str(), json_string(error.c_str()));
+        json_object_set_new(root.get(), "receipts", receipts);
         auto labels = json_object();
         for (const auto* key : {"previous", "next", "stop", "search", "favorite_songs", "shuffle_all", "play", "pause", "playing", "paused", "stopped", "choose_music"})
             json_object_set_new(labels, key, json_string(aurore::getStr(std::string("app/") + key).c_str()));
         json_object_set_new(root.get(), "labels", labels);
-        if (!queue.empty()) {
-            json_object_set_new(root.get(), "current", json_pack("{s:s,s:s,s:s}", "id", queue[current].id.c_str(), "title", queue[current].title.c_str(), "artist", artist(queue[current]).c_str()));
-            const auto clockText = playbackTime(playbackMilliseconds() / 1000) + " / " + playbackTime(queue[current].duration);
+        if (current < queue.size()) {
+            auto track = remoteEntry(queue[current], unknownArtist);
+            if (remoteArt) json_object_set_new(track, "art", json_string(remoteArt->path.c_str()));
+            if (auto star = remoteStars.find(queue[current].id); star != remoteStars.end())
+                json_object_set_new(track, "starred", json_boolean(star->second));
+            json_object_set_new(root.get(), "current", track);
+            const auto elapsedMs = playbackMilliseconds();
+            json_object_set_new(root.get(), "elapsed", json_integer(elapsedMs));
+            json_object_set_new(root.get(), "seekable", json_boolean(music && (!stream || stream->size() >= 0)));
+            const auto clockText = playbackTime(elapsedMs / 1000) + " / " + playbackTime(queue[current].duration);
             json_object_set_new(root.get(), "time", json_string(clockText.c_str()));
+            publishLyrics(root.get(), queue[current].id, elapsedMs);
         }
-        const auto& source = remoteResultsSet ? remoteResults : displayEntries;
-        auto songs = json_array();
-        for (const auto& entry : source) if (entry.kind == EntryKind::Song)
-            json_array_append_new(songs, json_pack("{s:s,s:s,s:s}", "id", entry.id.c_str(), "title", entry.title.c_str(), "artist", artist(entry).c_str()));
-        json_object_set_new(root.get(), "songs", songs);
+        if (remoteFavoritePages) {
+            json_object_set_new(root.get(), "favorites", json_pack("{s:s,s:I}", "path", remoteFavoritePages->path.c_str(),
+                "pages", static_cast<json_int_t>(remoteFavoritePages->pages.size())));
+        }
+        publishRemoteResults(root.get(), remoteInlineResults);
         char* encoded = json_dumps(root.get(), JSON_COMPACT);
-        if (encoded) { remote.publish(encoded); std::free(encoded); }
+        if (encoded) {
+            remote.publish(encoded, remoteFavoritePages,
+                current < queue.size() && queue[current].id == lyricsTrack ? remoteLyricsDocument : nullptr, remoteQueueDocument, remoteArt, remoteDetailArt, remoteResultDocuments);
+            std::free(encoded);
+        }
     }
     void logout() {
         logoutRequested = false;
         remote.stop(); suppressPlayback = true; stop();
         if (api) api->cancel();
         if (job.valid()) { job.wait(); try { job.get(); } catch (...) {} }
+        if (lyricsJob.valid()) { try { lyricsJob.get(); } catch (...) {} }
         waitCoverJobs();
         retiredStreams.clear(); // Joins download threads before their Api goes away.
         api.reset();
-        queue.clear(); current = 0;
+        setQueue({});
         homeSections = {}; homeLoaded = false; homeSelectedRow = homeSelectedItem = 0;
         favoriteAlbums.clear(); favoriteTracks.clear(); favoritesLoaded = false; cachedAlbums.clear();
         playlists.clear(); playlistsLoaded = false; openedPlaylist = {}; playlistParentOffset = 0;
         searchAlbums.clear(); artistAlbums.clear(); albumQuery.clear(); artistCatalog = {}; songCatalog = {}; artistParentOffset = 0; selectedArtistId.clear(); openedAlbum = {}; selectedArtist.clear(); selectedAlbum.clear();
         searchCacheValid = false; albumOrder = 0; returnMode = LibraryMode::Home; returnOffset = 0;
-        remoteResults.clear(); remoteResultsSet = false; remoteView.clear(); remoteNotice.clear(); remoteError.clear();
+        remoteResults.clear(); remoteResultsSet = false; remoteInlineResults = true; remoteView.clear(); remoteNotice.clear(); remoteError.clear();
+        remoteDetail.reset(); remoteArt.reset(); remoteDetailArt.reset(); remoteRecent.clear(); remoteNewest.clear(); remoteHomeLoaded = remoteMore = false; remoteOffset = 0;
+        remoteReceipts.clear(); remoteReceipt.clear(); remoteResultDocuments.clear(); remoteStars.clear(); queueUndo.reset();
+        remoteFavoritePages.reset();
+        remoteFavoriteTracks.clear();
+        remoteParents.clear();
+        lyricsRequested.clear(); lyricsLoading.clear(); lyricsTrack.clear(); lyricsError.clear();
+        currentLyrics = {}; remoteLyricsDocument.reset();
         coverCache.clear(); playerCover->clear(); playerCoverId.clear();
         restoreAlbums = false; reloadLyrics = false;
         if (settingsScreen) aurore::Application::popActivity();
@@ -1344,7 +1859,15 @@ public:
             if (mode == LibraryMode::Home && homeLoaded) showHome();
             else if (!displayEntries.empty() || api) redrawCollection();
         }
-        if (remote.running() && !job.valid()) { auto command = remote.take(); if (command) handleRemote(*command); }
+        if (remote.running() && !job.valid()) {
+            if (auto command = remote.take()) {
+                remoteReceipt = command->receipt;
+                remoteReceiptAction = command->action;
+                handleRemote(*command);
+                if (!job.valid()) completeRemoteReceipt();
+            }
+        }
+        pollLyrics();
         publishRemote();
         if (checkLayout) {
             checkLayout = false;
@@ -1367,10 +1890,10 @@ public:
             try { auto complete = job.get(); complete(); }
             catch (const std::exception& error) {
                 status->setText(localizedError(error));
-                if (lyricsScreen) lyricsScreen->setLyrics({}, localizedError(error));
                 remoteNotice = localizedError(error); preserveFocus = nullptr;
                 status->setTextColor(aurore::Application::getThemeVariant() == aurore::ThemeVariant::DARK ? nvgRGB(255, 165, 155) : nvgRGB(165, 35, 28));
             }
+            if (!job.valid()) completeRemoteReceipt();
             updateNavigation();
             refreshPlayer();
         }
@@ -1408,7 +1931,7 @@ public:
             progress->setWidthPercentage(duration > 0 ? std::min(100.0, 100.0 * elapsed / duration) : 0);
         }
     }
-    bool isBusy() const { return job.valid() || !coverJobs.empty(); }
+    bool isBusy() const { return job.valid() || lyricsJob.valid() || !coverJobs.empty(); }
 #ifdef NAVIDROME_UI_TEST
     size_t cachedCoverCount() const { return coverCache.size(); }
 #endif
@@ -1416,6 +1939,7 @@ public:
         remote.stop();
         if (api) api->cancel();
         if (job.valid()) { job.wait(); try { job.get(); } catch (...) {} }
+        if (lyricsJob.valid()) { try { lyricsJob.get(); } catch (...) {} }
         waitCoverJobs();
         stop();
         retiredStreams.clear();

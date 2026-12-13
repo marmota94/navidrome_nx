@@ -103,6 +103,8 @@
   "remote_network": "Conecta el Switch a Wi-Fi y desactiva y activa el control web.",
   "remote_start_error": "No se pudo iniciar el control en el puerto 8080. Desactívalo y actívalo para reintentar.",
   "remote_unknown_song": "Busca la pista de nuevo antes de seleccionarla.",
+  "remote_seek_error": "No se puede cambiar la posición de esta pista en este momento.",
+  "remote_queue_changed": "La cola de reproducción cambió. Inténtalo de nuevo.",
   "artists": "Artistas",
   "songs": "Pistas",
   "view_albums": "Ver álbumes",

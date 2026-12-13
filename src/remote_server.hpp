@@ -4,13 +4,26 @@
 #include <sys/socket.h>
 #include <unistd.h>
 #include <atomic>
+#include <charconv>
 #include <chrono>
 #include <deque>
 #include <fstream>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <thread>
+#include <vector>
 #include "remote_protocol.hpp"
+
+struct RemoteFavoritePages {
+    std::string path;
+    std::vector<std::string> pages;
+};
+
+struct RemoteDocument {
+    std::string path, body;
+    std::string type = "application/json; charset=utf-8";
+};
 
 class RemoteServer {
     int listener = -1;
@@ -21,11 +34,14 @@ class RemoteServer {
     std::deque<RemoteCommand> commands;
     std::string state = "{\"busy\":true}";
     std::string token, host, assets;
+    std::shared_ptr<const RemoteFavoritePages> favorites;
+    std::shared_ptr<const RemoteDocument> lyrics, queue, playerArt, collectionArt;
+    std::deque<std::shared_ptr<const RemoteDocument>> results;
     void respond(int client, int status, const std::string& type, const std::string& body) {
         auto response = "HTTP/1.1 " + std::to_string(status) + " Response\r\nContent-Type: " + type
             + "\r\nContent-Length: " + std::to_string(body.size())
             + "\r\nConnection: close\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff"
-              "\r\nReferrer-Policy: no-referrer\r\nContent-Security-Policy: default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'\r\n\r\n" + body;
+              "\r\nReferrer-Policy: no-referrer\r\nContent-Security-Policy: default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src blob:; frame-ancestors 'none'; base-uri 'none'\r\n\r\n" + body;
         const auto start = std::chrono::steady_clock::now();
         for (size_t sent = 0; sent < response.size();) {
             if (std::chrono::steady_clock::now() - start > std::chrono::seconds(2)) break;
@@ -55,12 +71,37 @@ class RemoteServer {
                 wire.append(buffer, static_cast<size_t>(count));
             }
             if (request.headers["host"] != host) throw HttpError{403};
-            if (request.path == "/api/state" || request.path == "/api/command") {
+            const bool favoritesRequest = request.path.rfind("/api/favorites/", 0) == 0;
+            const bool lyricsRequest = request.path.rfind("/api/lyrics/", 0) == 0;
+            const bool queueRequest = request.path.rfind("/api/queue/", 0) == 0;
+            const bool resultRequest = request.path.rfind("/api/result/", 0) == 0;
+            const bool artRequest = request.path.rfind("/api/art/", 0) == 0;
+            if (request.path == "/api/state" || request.path == "/api/command" || favoritesRequest || lyricsRequest || queueRequest || artRequest || resultRequest) {
                 if (!remoteAuthorized(request, token, host)) throw HttpError{401};
                 if (request.path == "/api/state" && request.method == "GET") {
                     std::string snapshot;
                     { std::lock_guard<std::mutex> lock(mutex); snapshot = state; }
                     respond(client, 200, "application/json; charset=utf-8", snapshot);
+                } else if (favoritesRequest && request.method == "GET") {
+                    std::shared_ptr<const RemoteFavoritePages> snapshot;
+                    { std::lock_guard<std::mutex> lock(mutex); snapshot = favorites; }
+                    if (!snapshot || request.path.rfind(snapshot->path, 0) != 0) throw HttpError{404};
+                    size_t index = 0;
+                    const auto end = request.path.data() + request.path.size();
+                    const auto parsed = std::from_chars(request.path.data() + snapshot->path.size(), end, index);
+                    if (parsed.ec != std::errc{} || parsed.ptr != end || index >= snapshot->pages.size()) throw HttpError{404};
+                    respond(client, 200, "application/json; charset=utf-8", snapshot->pages[index]);
+                } else if ((lyricsRequest || queueRequest || artRequest || resultRequest) && request.method == "GET") {
+                    std::shared_ptr<const RemoteDocument> snapshot;
+                    {
+                        std::lock_guard<std::mutex> lock(mutex);
+                        if (resultRequest) {
+                            for (const auto& result : results) if (result->path == request.path) { snapshot = result; break; }
+                        } else if (artRequest) snapshot = playerArt && playerArt->path == request.path ? playerArt : collectionArt;
+                        else snapshot = lyricsRequest ? lyrics : queue;
+                    }
+                    if (!snapshot || request.path != snapshot->path) throw HttpError{404};
+                    respond(client, 200, snapshot->type, snapshot->body);
                 } else if (request.path == "/api/command" && request.method == "POST") {
                     if (request.headers["content-type"].rfind("application/json", 0) != 0) throw HttpError{415};
                     auto command = parseRemoteCommand(request.body);
@@ -119,13 +160,25 @@ public:
         if (worker.joinable()) worker.join();
         if (listener >= 0) close(listener);
         listener = -1;
-        std::lock_guard<std::mutex> lock(mutex); commands.clear();
+        std::lock_guard<std::mutex> lock(mutex); commands.clear(); favorites.reset(); lyrics.reset(); queue.reset(); playerArt.reset(); collectionArt.reset(); results.clear();
     }
     bool running() const { return active; }
     unsigned short port() const { return listenPort; }
     std::string url() const { return "http://" + host; }
     std::string pairingCode() const { return token; }
-    void publish(std::string snapshot) { std::lock_guard<std::mutex> lock(mutex); state = std::move(snapshot); }
+    void publish(std::string snapshot, std::shared_ptr<const RemoteFavoritePages> pages = {},
+        std::shared_ptr<const RemoteDocument> lyricsDocument = {}, std::shared_ptr<const RemoteDocument> queueDocument = {},
+        std::shared_ptr<const RemoteDocument> playerArtwork = {}, std::shared_ptr<const RemoteDocument> collectionArtwork = {},
+        std::deque<std::shared_ptr<const RemoteDocument>> resultDocuments = {}) {
+        std::lock_guard<std::mutex> lock(mutex);
+        state = std::move(snapshot);
+        favorites = std::move(pages);
+        lyrics = std::move(lyricsDocument);
+        queue = std::move(queueDocument);
+        playerArt = std::move(playerArtwork);
+        collectionArt = std::move(collectionArtwork);
+        results = std::move(resultDocuments);
+    }
     std::optional<RemoteCommand> take() {
         std::lock_guard<std::mutex> lock(mutex);
         if (commands.empty()) return {};

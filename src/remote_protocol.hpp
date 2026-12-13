@@ -68,7 +68,12 @@ inline bool remoteAuthorized(const RemoteRequest& request, const std::string& to
     for (size_t i = 0; i < expected.size(); ++i) difference |= static_cast<unsigned char>(expected[i] ^ auth->second[i]);
     return difference == 0;
 }
-struct RemoteCommand { std::string action, value; };
+struct RemoteCommand {
+    std::string action, value, searchType = "song";
+    json_int_t revision = 0, position = 0, destination = 0;
+    std::string receipt{}, kind{}, mode{};
+    bool checkedRevision = false;
+};
 inline RemoteCommand parseRemoteCommand(const std::string& body) {
     if (body.size() > 2048) throw HttpError{413};
     auto root = json_loadb(body.data(), body.size(), JSON_REJECT_DUPLICATES, nullptr);
@@ -76,16 +81,63 @@ inline RemoteCommand parseRemoteCommand(const std::string& body) {
     auto action = json_string_value(json_object_get(root, "action"));
     RemoteCommand command{action ? action : "", ""};
     if (action && json_string_length(json_object_get(root, "action")) != command.action.size()) { json_decref(root); throw HttpError{400}; }
-    if (command.action == "search" || command.action == "play") {
-        auto value = json_string_value(json_object_get(root, command.action == "search" ? "query" : "id"));
-        if (!value) { json_decref(root); throw HttpError{400}; }
-        command.value = value;
-        if (json_string_length(json_object_get(root, command.action == "search" ? "query" : "id")) != command.value.size()) { json_decref(root); throw HttpError{400}; }
-        if (command.value.size() > (command.action == "play" ? 256u : 512u)
-            || (command.action == "play" && command.value.empty())) { json_decref(root); throw HttpError{400}; }
+    auto reject = [&] { json_decref(root); throw HttpError{400}; };
+    auto field = [&](const char* name, size_t limit, bool required = false) {
+        const auto item = json_object_get(root, name);
+        if (!item && !required) return std::string{};
+        const auto value = json_string_value(item);
+        if (!value || json_string_length(item) > limit || json_string_length(item) != std::string(value).size()
+            || (required && !*value)) reject();
+        return std::string(value);
+    };
+    auto number = [&](const char* name) {
+        auto item = json_object_get(root, name);
+        if (!json_is_integer(item) || json_integer_value(item) < 0) reject();
+        return json_integer_value(item);
+    };
+    command.receipt = field("receipt", 64);
+    for (const auto c : command.receipt)
+        if (!std::isalnum(static_cast<unsigned char>(c)) && c != '-' && c != '_') reject();
+    command.kind = field("kind", 16);
+    command.mode = field("mode", 16);
+    if (!command.kind.empty() && command.kind != "album" && command.kind != "artist" && command.kind != "playlist") reject();
+    if (!command.mode.empty() && command.mode != "play" && command.mode != "shuffle"
+        && command.mode != "next" && command.mode != "append") reject();
+    if (json_object_get(root, "revision")) {
+        command.checkedRevision = true;
+        command.revision = number("revision");
+    }
+    if (command.action == "queue_play" || command.action == "queue_remove" || command.action == "queue_up"
+        || command.action == "queue_down" || command.action == "queue_move") {
+        if (!command.checkedRevision) reject();
+        command.position = number("position");
+        if (command.action == "queue_move") command.destination = number("destination");
+    } else if (command.action == "queue_clear" || command.action == "queue_undo" || command.action == "queue_save") {
+        if (!command.checkedRevision) reject();
+        if (command.action == "queue_save") command.value = field("name", 128, true);
+    } else if (command.action == "seek") {
+        command.position = number("position");
+        command.value = field("id", 256, true);
+    } else if (command.action == "search") {
+        command.value = field("query", 512);
+        if (!json_object_get(root, "query")) reject();
+        if (json_object_get(root, "type")) command.searchType = field("type", 16, true);
+        if (command.searchType != "song" && command.searchType != "artist"
+            && command.searchType != "album" && command.searchType != "all") reject();
+    } else if (command.action == "play" || command.action == "open" || command.action == "lyrics"
+        || command.action == "enqueue" || command.action == "play_favorite" || command.action == "play_now"
+        || command.action == "play_next" || command.action == "collection" || command.action == "star"
+        || command.action == "unstar") {
+        command.value = field("id", 256, true);
+        if (command.action == "collection" && ((command.kind != "album" && command.kind != "playlist") || command.mode.empty())) reject();
+    } else if (command.action == "library") {
+        if (command.kind.empty()) reject();
+        if (json_object_get(root, "position")) command.position = number("position");
+        if (command.position > 50000) reject();
     } else if (command.action != "previous" && command.action != "next" && command.action != "toggle"
-        && command.action != "stop" && command.action != "favorites" && command.action != "shuffle") {
-        json_decref(root); throw HttpError{400};
+        && command.action != "stop" && command.action != "favorites" && command.action != "shuffle"
+        && command.action != "browse_back" && command.action != "home") {
+        reject();
     }
     json_decref(root);
     return command;

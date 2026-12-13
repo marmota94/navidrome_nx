@@ -77,6 +77,10 @@ public:
         if (paused) playbackClock.pause();
         else if (!waitingForData) playbackClock.resume();
     }
+    void seekPlaybackClock(long long milliseconds) {
+        std::lock_guard<std::mutex> guard(mutex);
+        playbackClock.seek(milliseconds);
+    }
     long long playbackMilliseconds() const {
         std::lock_guard<std::mutex> guard(mutex);
         return playbackClock.milliseconds();

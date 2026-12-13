@@ -15,6 +15,10 @@ class PlaybackClock {
     bool running = false;
 public:
     void reset() { accumulated = Clock::duration::zero(); running = false; }
+    void seek(long long milliseconds) {
+        accumulated = std::chrono::milliseconds(milliseconds);
+        started = Clock::now();
+    }
     void resume(Clock::time_point now = Clock::now()) {
         if (!running) { started = now; running = true; }
     }

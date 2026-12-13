@@ -1,4 +1,5 @@
 #pragma once
+#include <string_view>
 #include <curl/curl.h>
 #include <jansson.h>
 #include <mbedtls/md5.h>
@@ -35,6 +36,8 @@ struct Entry {
     std::string created;
     std::string suffix;
     long long bitRate = 0, samplingRate = 0, bitDepth = 0, channelCount = 0, songCount = 0;
+    std::string albumId{}, artistId{};
+    bool starred = false, queuedManually = false;
 };
 struct Transfer {
     std::vector<char> bytes;
@@ -114,13 +117,24 @@ class Api {
 #endif
     }
     void perform(const std::string& endpoint, const std::vector<std::pair<std::string, std::string>>& params,
-        const std::string& salt, Transfer& output) const {
-        const auto url = authenticatedUrl(endpoint, params, salt);
+        const std::string& salt, Transfer& output, bool form = false) const {
+        const auto url = authenticatedUrl(endpoint, form ? std::vector<std::pair<std::string, std::string>>{} : params, salt);
+        std::string formBody;
+        if (form) {
+            for (const auto& [key, value] : params) {
+                if (!formBody.empty()) formBody += '&';
+                formBody += encode(escaper(), key) + "=" + encode(escaper(), value);
+            }
+        }
         auto recycle = [this](CURL* handle) { returnRequest(handle); };
         std::unique_ptr<CURL, decltype(recycle)> curl(takeRequest(), recycle);
         if (!curl) throw ApiError("http_client");
         output.apiCancelled = &cancelled;
         curl_easy_setopt(curl.get(), CURLOPT_URL, url.c_str());
+        if (form) {
+            curl_easy_setopt(curl.get(), CURLOPT_POSTFIELDSIZE, static_cast<long>(formBody.size()));
+            curl_easy_setopt(curl.get(), CURLOPT_POSTFIELDS, formBody.c_str());
+        }
 #if LIBCURL_VERSION_NUM >= 0x075500
         curl_easy_setopt(curl.get(), CURLOPT_PROTOCOLS_STR, "http,https");
 #else
@@ -203,6 +217,11 @@ public:
         perform(endpoint, params, salt, output);
         return std::move(output.bytes);
     }
+    void createPlaylist(const std::vector<std::pair<std::string, std::string>>& params, const std::string& salt) const {
+        Transfer output{{}, 8 * 1024 * 1024};
+        perform("createPlaylist", params, salt, output, true);
+        response(output.bytes);
+    }
     // Hands the body to `sink` as it arrives; setting `stop` aborts the transfer.
     void download(const std::string& endpoint, const std::vector<std::pair<std::string, std::string>>& params,
         const std::string& salt, size_t limit, std::function<bool(const char*, size_t)> sink,
@@ -223,6 +242,22 @@ public:
         }
         return jsonOwner(json_incref(body));
     }
+    static Entry entry(json_t* value, EntryKind kind) {
+        auto artist = json_string_value(json_object_get(value, "artist"));
+        auto duration = json_integer_value(json_object_get(value, "duration"));
+        auto cover = json_string_value(json_object_get(value, "coverArt"));
+        auto created = json_string_value(json_object_get(value, "created"));
+        const auto suffix = json_string_value(json_object_get(value, "suffix"));
+        auto number = [value](const char* key) { return std::max<json_int_t>(0, json_integer_value(json_object_get(value, key))); };
+        const auto string = [value](const char* key) {
+            const auto text = json_string_value(json_object_get(value, key));
+            return text ? text : "";
+        };
+        return {field(value, "id"), field(value, kind == EntryKind::Song ? "title" : "name"),
+            artist ? artist : "", duration > 0 ? duration : 0, cover ? cover : "", kind, created ? created : "",
+            suffix ? suffix : "", number("bitRate"), number("samplingRate"), number("bitDepth"), number("channelCount"),
+            number("songCount"), string("albumId"), string("artistId"), json_is_string(json_object_get(value, "starred"))};
+    }
     static std::vector<Entry> entries(json_t* body, const char* group, const char* item) {
         auto array = json_object_get(json_object_get(body, group), item);
         if (!array) return {};
@@ -230,14 +265,9 @@ public:
         std::vector<Entry> result;
         size_t index; json_t* value;
         json_array_foreach(array, index, value) {
-            auto artist = json_string_value(json_object_get(value, "artist"));
-            auto duration = json_integer_value(json_object_get(value, "duration"));
-            auto cover = json_string_value(json_object_get(value, "coverArt"));
-            auto created = json_string_value(json_object_get(value, "created"));
-            const auto suffix = json_string_value(json_object_get(value, "suffix"));
-            auto number = [value](const char* key) { return std::max<json_int_t>(0, json_integer_value(json_object_get(value, key))); };
-            const auto kind = std::string(item) == "album" ? EntryKind::Album : std::string(item) == "artist" ? EntryKind::Artist : std::string(item) == "playlist" ? EntryKind::Playlist : EntryKind::Song;
-            result.push_back({field(value, "id"), field(value, kind == EntryKind::Song ? "title" : "name"), artist ? artist : "", duration > 0 ? duration : 0, cover ? cover : "", kind, created ? created : "", suffix ? suffix : "", number("bitRate"), number("samplingRate"), number("bitDepth"), number("channelCount"), number("songCount")});
+            const auto name = std::string_view(item);
+            const auto kind = name == "album" ? EntryKind::Album : name == "artist" ? EntryKind::Artist : name == "playlist" ? EntryKind::Playlist : EntryKind::Song;
+            result.push_back(entry(value, kind));
         }
         return result;
     }

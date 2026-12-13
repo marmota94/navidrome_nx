@@ -194,7 +194,7 @@ AURORE_TEST(all_app_screens) {
         std::regex_search(pairing, pairingCode, std::regex("[0-9a-f]{32}"));
     AURORE_CHECK(paired);
     if (paired) {
-        auto request = [&](const char* path, const char* payload = nullptr) {
+        auto request = [&](const std::string& path, const char* payload = nullptr) {
             std::unique_ptr<CURL, decltype(&curl_easy_cleanup)> curl(curl_easy_init(), curl_easy_cleanup);
             const auto url = remoteUrl.str() + path;
             const auto auth = "Authorization: Bearer " + pairingCode.str();
@@ -217,6 +217,23 @@ AURORE_TEST(all_app_screens) {
         auto send = [&](const char* payload) {
             const auto result = request("/api/command", payload);
             AURORE_CHECK(json_is_true(json_object_get(result.get(), "accepted")));
+        };
+        auto complete = [&](const char* receipt, std::string_view expected = "") {
+            AURORE_CHECK(wait([&] {
+                const auto state = request("/api/state");
+                const auto value = json_string_value(json_object_get(json_object_get(state.get(), "receipts"), receipt));
+                return value && expected == value;
+            }));
+        };
+        auto queueCommand = [&](const char* action, json_int_t revision, const char* receipt, const char* name = nullptr) {
+            const auto body = jsonOwner(json_pack("{s:s,s:I,s:s}", "action", action, "revision", revision, "receipt", receipt));
+            if (name) json_object_set_new(body.get(), "name", json_string(name));
+            std::unique_ptr<char, decltype(&std::free)> encoded(json_dumps(body.get(), JSON_COMPACT), std::free);
+            send(encoded.get());
+        };
+        auto trackId = [](json_t* tracks, size_t index) -> std::string_view {
+            const auto id = json_string_value(json_object_get(json_array_get(tracks, index), "id"));
+            return id ? id : "";
         };
         auto trackPlaying = [&](bool expected) {
             const auto state = request("/api/state");
@@ -242,6 +259,207 @@ AURORE_TEST(all_app_screens) {
         AURORE_CHECK(wait([&] { return trackPlaying(false); })); // A one-song queue ends naturally.
         send(R"({"action":"toggle"})");
         AURORE_CHECK(wait([&] { return trackPlaying(true); }));
+
+        send(R"({"action":"favorites"})");
+        std::string favoritesPath;
+        AURORE_CHECK(wait([&] {
+            const auto state = request("/api/state");
+            const auto favorites = json_object_get(state.get(), "favorites");
+            const auto path = json_string_value(json_object_get(favorites, "path"));
+            if (!path) return false;
+            favoritesPath = path;
+            const auto songs = json_object_get(state.get(), "songs");
+            const auto id = json_string_value(json_object_get(json_array_get(songs, 0), "id"));
+            return json_integer_value(json_object_get(favorites, "pages")) == 2
+                && json_array_size(songs) == 1 && id && std::string_view(id) == "song-11";
+        }));
+        if (!favoritesPath.empty()) {
+            for (size_t page = 0; page < 2; ++page) {
+                const auto songs = request(favoritesPath + std::to_string(page));
+                const size_t count = page == 0 ? 50 : 22;
+                AURORE_CHECK(json_array_size(songs.get()) == count);
+                for (size_t i = 0; i < count; ++i) {
+                    const auto id = json_string_value(json_object_get(json_array_get(songs.get(), i), "id"));
+                    AURORE_CHECK(id && id == "song-" + std::to_string(page * 50 + i));
+                }
+            }
+            const auto pastEnd = request(favoritesPath + "2");
+            AURORE_CHECK(json_is_true(json_object_get(pastEnd.get(), "error")));
+            send(R"({"action":"play_favorite","id":"song-71"})");
+            AURORE_CHECK(wait([&] {
+                const auto state = request("/api/state");
+                const auto id = json_string_value(json_object_get(json_object_get(state.get(), "current"), "id"));
+                return id && std::string(id) == "song-71" && json_is_true(json_object_get(state.get(), "playing"));
+            }));
+        }
+
+        auto firstResult = [&](const char* list, const char* expected, bool canGoBack) {
+            const auto state = request("/api/state");
+            const auto id = json_string_value(json_object_get(json_array_get(json_object_get(state.get(), list), 0), "id"));
+            return id && std::string_view(id) == expected && json_is_true(json_object_get(state.get(), "canBrowseBack")) == canGoBack;
+        };
+        send(R"({"action":"search","type":"album","query":"Album 00"})");
+        AURORE_CHECK(wait([&] { return firstResult("collections", "album-0", false); }));
+        send(R"({"action":"open","id":"album-0"})");
+        AURORE_CHECK(wait([&] { return firstResult("songs", "song-0", true); }));
+        send(R"({"action":"browse_back"})");
+        AURORE_CHECK(wait([&] { return firstResult("collections", "album-0", false); }));
+
+        send(R"({"action":"search","type":"artist","query":"Artist 0"})");
+        AURORE_CHECK(wait([&] { return firstResult("collections", "artist-0", false); }));
+        send(R"({"action":"open","id":"artist-0"})");
+        AURORE_CHECK(wait([&] { return firstResult("collections", "album-0", true); }));
+        send(R"({"action":"open","id":"album-0"})");
+        AURORE_CHECK(wait([&] { return firstResult("songs", "song-0", true); }));
+        send(R"({"action":"play","id":"song-0"})");
+        AURORE_CHECK(wait([&] {
+            const auto state = request("/api/state");
+            const auto id = json_string_value(json_object_get(json_object_get(state.get(), "current"), "id"));
+            return id && std::string_view(id) == "song-0" && json_is_true(json_object_get(state.get(), "playing"));
+        }));
+
+        auto checkLyrics = [&](bool synced, size_t count, const char* firstLine) {
+            std::string lyricsPath;
+            AURORE_CHECK(wait([&] {
+                const auto state = request("/api/state");
+                const auto lyrics = json_object_get(state.get(), "lyrics");
+                const auto path = json_string_value(json_object_get(lyrics, "path"));
+                const auto line = json_integer_value(json_object_get(lyrics, "activeLine"));
+                if (!path || (synced ? line < 1 : line != -1)) return false;
+                lyricsPath = path;
+                return true;
+            }));
+            if (lyricsPath.empty()) return;
+            const auto lines = request(lyricsPath);
+            AURORE_CHECK(json_array_size(lines.get()) == count);
+            const auto first = json_string_value(json_array_get(lines.get(), 0));
+            AURORE_CHECK(first && std::string_view(first) == firstLine);
+        };
+        send(R"({"action":"lyrics","id":"song-0"})");
+        checkLyrics(true, 24, "Lyrics line 1");
+
+        send(R"({"action":"play","id":"song-2"})");
+        AURORE_CHECK(wait([&] {
+            const auto state = request("/api/state");
+            const auto id = json_string_value(json_object_get(json_object_get(state.get(), "current"), "id"));
+            return id && std::string_view(id) == "song-2" && !json_object_get(state.get(), "lyrics");
+        }));
+        send(R"({"action":"lyrics","id":"song-2"})");
+        checkLyrics(false, 2, "Plain line one");
+
+        send(R"({"action":"search","type":"all","query":"","receipt":"grouped-search"})");
+        send(R"({"action":"library","kind":"playlist","receipt":"playlist-library"})");
+        complete("playlist-library");
+        const auto searchResult = request("/api/result/grouped-search");
+        const auto searchSongs = json_object_get(searchResult.get(), "songs");
+        const auto searchCollections = json_object_get(searchResult.get(), "collections");
+        AURORE_CHECK(json_array_size(searchSongs) == 12);
+        AURORE_CHECK(json_array_size(searchCollections) == 53);
+        AURORE_CHECK(trackId(searchCollections, 0) == "artist-0");
+        AURORE_CHECK(trackId(searchCollections, 3) == "album-0");
+        const auto library = request("/api/result/playlist-library");
+        AURORE_CHECK(trackId(json_object_get(library.get(), "collections"), 0) == "playlist-0");
+
+        auto queueEdit = [&](const char* action, json_int_t revision, int position) {
+            const auto body = jsonOwner(json_pack("{s:s,s:I,s:i}", "action", action, "revision", revision, "position", position));
+            std::unique_ptr<char, decltype(&std::free)> encoded(json_dumps(body.get(), JSON_COMPACT), std::free);
+            send(encoded.get());
+        };
+        auto queueState = [&](int count, int position, const char* currentId, json_int_t after = 0) {
+            Json snapshot = jsonOwner(nullptr);
+            AURORE_CHECK(wait([&] {
+                const auto state = request("/api/state");
+                const auto id = json_string_value(json_object_get(json_object_get(state.get(), "current"), "id"));
+                const auto queue = json_object_get(state.get(), "queue");
+                if (!id || std::string_view(id) != currentId || !json_is_true(json_object_get(state.get(), "playing"))
+                    || json_integer_value(json_object_get(queue, "count")) != count
+                    || json_integer_value(json_object_get(queue, "position")) != position
+                    || json_integer_value(json_object_get(queue, "revision")) <= after) return false;
+                snapshot = jsonOwner(json_incref(queue));
+                return true;
+            }));
+            return snapshot;
+        };
+        const auto queueRevision = [](const Json& queue) { return json_integer_value(json_object_get(queue.get(), "revision")); };
+        const auto initial = queueState(6, 2, "song-2");
+        if (initial) {
+            queueEdit("queue_down", queueRevision(initial), 1);
+            const auto moved = queueState(6, 1, "song-2", queueRevision(initial));
+            if (moved) {
+                queueEdit("queue_remove", queueRevision(initial), 0);
+                AURORE_CHECK(wait([&] {
+                    const auto state = request("/api/state");
+                    const auto notice = json_string_value(json_object_get(state.get(), "notice"));
+                    return notice && std::string_view(notice) == aurore::getStr("app/remote_queue_changed");
+                }));
+                queueEdit("queue_remove", queueRevision(moved), 0);
+                const auto removed = queueState(5, 0, "song-2", queueRevision(moved));
+                send(R"({"action":"enqueue","id":"song-0"})");
+                const auto added = queueState(6, 0, "song-2", queueRevision(removed));
+                if (added) {
+                    const auto path = json_string_value(json_object_get(added.get(), "path"));
+                    const auto tracks = request(path ? path : "");
+                    const auto last = json_string_value(json_object_get(json_array_get(tracks.get(), 5), "id"));
+                    AURORE_CHECK(last && std::string_view(last) == "song-0");
+                    queueEdit("queue_play", queueRevision(added), 5);
+                    queueState(6, 5, "song-0", queueRevision(removed));
+                }
+            }
+        }
+        auto tracksForQueue = [&](const Json& queue) {
+            const auto path = json_string_value(json_object_get(queue.get(), "path"));
+            return path ? request(path) : jsonOwner(nullptr);
+        };
+        send(R"({"action":"play_next","id":"song-3","receipt":"insert-next"})");
+        complete("insert-next");
+        auto next = queueState(7, 5, "song-0");
+        if (next) {
+            auto tracks = tracksForQueue(next);
+            AURORE_CHECK(trackId(tracks.get(), 6) == "song-3");
+            AURORE_CHECK(json_is_true(json_object_get(next.get(), "manual")));
+            AURORE_CHECK(json_is_true(json_object_get(next.get(), "undo")));
+
+            send(R"({"action":"play_now","id":"song-4","receipt":"single-track-now"})");
+            complete("single-track-now");
+            auto selected = queueState(8, 6, "song-4", queueRevision(next));
+            if (selected) {
+                tracks = tracksForQueue(selected);
+                AURORE_CHECK(trackId(tracks.get(), 7) == "song-3");
+
+                send(R"({"action":"collection","kind":"playlist","mode":"append","id":"playlist-0","receipt":"append-playlist"})");
+                complete("append-playlist");
+                auto appended = queueState(80, 6, "song-4", queueRevision(selected));
+                if (appended) {
+                    tracks = tracksForQueue(appended);
+                    AURORE_CHECK(trackId(tracks.get(), 8) == "song-0");
+                    AURORE_CHECK(trackId(tracks.get(), 79) == "song-71");
+
+                    queueCommand("queue_clear", queueRevision(selected), "stale-clear");
+                    complete("stale-clear", aurore::getStr("app/remote_queue_changed"));
+                    queueCommand("queue_clear", queueRevision(appended), "clear-upcoming");
+                    complete("clear-upcoming");
+                    auto cleared = queueState(7, 6, "song-4", queueRevision(appended));
+                    if (cleared) {
+                        queueCommand("queue_undo", queueRevision(cleared), "undo-clear");
+                        complete("undo-clear");
+                        auto restored = queueState(80, 6, "song-4", queueRevision(cleared));
+                        if (restored) {
+                            queueCommand("queue_save", queueRevision(restored), "save-queue", "Late & Live");
+                            complete("save-queue");
+                            send(R"({"action":"open","kind":"playlist","id":"saved-playlist-0","receipt":"view-saved"})");
+                            complete("view-saved");
+                            const auto saved = request("/api/result/view-saved");
+                            const auto title = json_string_value(json_object_get(json_object_get(saved.get(), "detail"), "title"));
+                            AURORE_CHECK(title && std::string_view(title) == "Late & Live");
+                            const auto savedTracks = json_object_get(saved.get(), "songs");
+                            AURORE_CHECK(json_array_size(savedTracks) == 80);
+                            AURORE_CHECK(trackId(savedTracks, 7) == "song-3");
+                            AURORE_CHECK(trackId(savedTracks, 79) == "song-71");
+                        }
+                    }
+                }
+            }
+        }
     }
     app->shutdown();
 }

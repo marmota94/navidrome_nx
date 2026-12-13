@@ -17,6 +17,8 @@ ALBUMS = [{'id': f'album-{i}', 'name': f'Album {i:02}', 'artist': f'Artist {i % 
 SONGS = [{'id': f'song-{i}', 'title': f'Track {i:02}', 'artist': f'Artist {i % 3}', 'album': f'Album {i // 2:02}', 'coverArt': f'cover-{i // 2}', 'duration': 20, 'suffix': 'flac', 'bitRate': 900, 'samplingRate': 44100, 'bitDepth': 16, 'channelCount': 2} for i in range(12)]
 PLAYLIST = [dict(SONGS[i % len(SONGS)], id=f'song-{i}', title=f'Track {i:02}', coverArt=f'playlist-cover-{i}') for i in range(72)]
 
+PLAYLIST_INFO = {'id': 'playlist-0', 'name': 'Evening playlist', 'songCount': len(PLAYLIST), 'coverArt': 'playlist-cover'}
+
 def png(seed):
     color = hashlib.sha256(seed.encode()).digest()
     def chunk(kind, data):
@@ -39,7 +41,20 @@ short_wav = tone(2)
 class Server(http.server.BaseHTTPRequestHandler):
     def log_message(self, *_):
         pass
+    def do_POST(self):
+        if not self.path.split('?', 1)[0].endswith('/createPlaylist.view'):
+            self.send_error(405)
+            return
+        if self.headers.get_content_type() != 'application/x-www-form-urlencoded':
+            self.send_error(415)
+            return
+        form = urllib.parse.parse_qs(self.rfile.read(int(self.headers.get('Content-Length', '0'))).decode())
+        self.serve(form)
+
     def do_GET(self):
+        self.serve()
+
+    def serve(self, form=None):
         url = urllib.parse.urlsplit(self.path)
         if url.path == '/end-stalled-stream':
             self.server.end_stall.set()
@@ -50,7 +65,8 @@ class Server(http.server.BaseHTTPRequestHandler):
         expected = hashlib.md5(('test-secret' + query.get('s', [''])[0]).encode()).hexdigest()
         if query.get('u') != ['test-user'] or query.get('t') != [expected]:
             self.send_error(401); return
-        endpoint = urllib.parse.urlsplit(self.path).path.split('/')[-1].removesuffix('.view')
+        query.update(form or {})
+        endpoint = url.path.split('/')[-1].removesuffix('.view')
         body = {'status': 'ok'}
         if endpoint == 'getAlbumList2':
             offset = int(query.get('offset', ['0'])[0]); size = int(query.get('size', ['50'])[0])
@@ -63,13 +79,36 @@ class Server(http.server.BaseHTTPRequestHandler):
                 offset = int(query.get(kind+'Offset', ['0'])[0]); count = int(query.get(kind+'Count', ['0'])[0])
                 result[kind] = matches[offset:offset+count]
             body['searchResult3'] = result
-        elif endpoint == 'getStarred2': body['starred2'] = {'song': SONGS[:6], 'album': ALBUMS[:3]}
+        elif endpoint == 'getStarred2': body['starred2'] = {'song': PLAYLIST, 'album': ALBUMS[:3]}
         elif endpoint == 'getRandomSongs': body['randomSongs'] = {'song': SONGS[:int(query.get('size', ['12'])[0])]}
-        elif endpoint == 'getAlbum': body['album'] = {'song': SONGS[:6]}
-        elif endpoint == 'getArtist': body['artist'] = {'album': ALBUMS[:4]}
-        elif endpoint == 'getPlaylists': body['playlists'] = {'playlist': [{'id': 'playlist-0', 'name': 'Evening playlist', 'songCount': len(PLAYLIST), 'coverArt': 'playlist-cover'}]}
-        elif endpoint == 'getPlaylist': body['playlist'] = {'entry': PLAYLIST}
-        elif endpoint == 'getLyricsBySongId': body['lyricsList'] = {'structuredLyrics': [{'synced': True, 'line': [{'start': i * 1000, 'value': f'Lyrics line {i+1}'} for i in range(24)]}]}
+        elif endpoint == 'getAlbum':
+            entry = next((album for album in ALBUMS if [album['id']] == query.get('id')), ALBUMS[0])
+            body['album'] = dict(entry, song=SONGS[:6])
+        elif endpoint == 'getArtist':
+            entry = next((artist for artist in ARTISTS if [artist['id']] == query.get('id')), ARTISTS[0])
+            body['artist'] = dict(entry, album=ALBUMS[:4])
+        elif endpoint == 'getSong':
+            body['song'] = next((song for song in PLAYLIST if [song['id']] == query.get('id')), {})
+        elif endpoint == 'getPlaylists':
+            body['playlists'] = {'playlist': [PLAYLIST_INFO, *self.server.saved_playlists.values()]}
+        elif endpoint == 'getPlaylist':
+            key = query.get('id', [''])[0]
+            body['playlist'] = self.server.saved_playlists.get(key, dict(PLAYLIST_INFO, entry=PLAYLIST))
+        elif endpoint == 'createPlaylist':
+            tracks = {song['id']: song for song in PLAYLIST}
+            name = query.get('name', [''])[0]
+            song_ids = query.get('songId', [])
+            if not name or not song_ids or any(song_id not in tracks for song_id in song_ids):
+                self.send_error(400)
+                return
+            key = f'saved-playlist-{len(self.server.saved_playlists)}'
+            self.server.saved_playlists[key] = {'id': key, 'name': name, 'songCount': len(song_ids),
+                                                'entry': [tracks[song_id] for song_id in song_ids]}
+            body['playlist'] = self.server.saved_playlists[key]
+        elif endpoint == 'getLyricsBySongId' and query.get('id') != ['song-2']:
+            body['lyricsList'] = {'structuredLyrics': [{'synced': True, 'line': [{'start': i * 1000, 'value': f'Lyrics line {i+1}'} for i in range(24)]}]}
+        elif endpoint == 'getLyrics' and query.get('title') == ['Track 02']:
+            body['lyrics'] = {'value': 'Plain line one\nPlain line two'}
         raw = json.dumps({'subsonic-response': body}).encode()
         if endpoint == 'getCoverArt': raw = png(query.get('id', ['cover'])[0])
         elif endpoint == 'stream': raw = short_wav if query.get('id') == ['song-11'] else wav
@@ -91,6 +130,7 @@ with http.server.ThreadingHTTPServer(('127.0.0.1', 0), Server) as server:
     binary = os.path.abspath('build.ui/navidrome_ui_tests')
     try:
         for locale in ['en-US', 'es-419']:
+            server.saved_playlists = {}
             server.stall_next_song = True
             server.end_stall = threading.Event()
             subprocess.run([binary], env=dict(env, NAVIDROME_UI_LANG=locale), check=True)

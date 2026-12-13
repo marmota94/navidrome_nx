@@ -1,20 +1,152 @@
 <!doctype html>
 <html lang="en">
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <title>Navidrome NX Remote</title>
 <link rel="stylesheet" href="/style.css">
-<main>
-  <header><p class="eyebrow">NAVIDROME NX</p><h1 id="heading">Switch remote</h1></header>
-  <form id="pair"><label id="pair-label" for="code">Pairing code from Switch settings</label><input id="code" autocomplete="off" spellcheck="false" maxlength="32" required><button id="connect">Connect</button></form>
-  <p id="message" role="status" aria-live="polite"></p>
-  <section id="remote" hidden>
-    <article><p id="play-state" class="eyebrow"></p><h2 id="title"></h2><p id="artist"></p><p id="time"></p></article>
-    <nav class="transport" aria-label="Playback"><button id="previous" data-action="previous">Previous</button><button id="toggle" data-action="toggle">Play / Pause</button><button id="next" data-action="next">Next</button><button id="stop" data-action="stop">Stop</button></nav>
-    <form id="search"><label id="search-label" for="query">Find a song</label><div class="row"><input id="query" maxlength="128" type="search"><button id="find">Search</button></div></form>
-    <div class="row"><button id="favorites" data-action="favorites">Favorites</button><button id="shuffle" data-action="shuffle">Shuffle all favorites</button></div>
-    <h2 id="view"></h2><ul id="songs"></ul><button id="disconnect">Disconnect</button>
-  </section>
-</main>
+<body>
+<div id="shell">
+  <header class="masthead">
+    <div class="wordmark"><span class="brand-icon" aria-hidden="true">♫</span> Navidrome <strong>NX</strong></div>
+    <button id="device" type="button" hidden><span class="connection-dot"></span><span id="connection">Playing on Switch</span></button>
+  </header>
+  <main>
+    <form id="pair">
+      <h1 id="pair-heading">Connect to Switch</h1>
+      <p id="pair-help">Open Settings → Remote on your Switch, then scan the QR code or enter its pairing code.</p>
+      <label id="pair-label" for="code">Pairing code</label>
+      <input id="code" autocomplete="off" autocapitalize="none" spellcheck="false" maxlength="32" required>
+      <button class="primary" id="connect">Connect</button>
+      <p id="pair-status" role="status"></p>
+    </form>
+    <div id="remote" hidden>
+      <section id="home-panel" aria-labelledby="home-heading">
+        <h1 id="home-heading">Home</h1>
+        <button id="home-session" type="button" class="session-card">
+          <span id="home-playing">Playing on Switch</span>
+          <strong id="home-track"></strong><span id="home-artist"></span>
+        </button>
+        <button id="home-favorites" type="button" class="shortcut">♥ <span id="home-favorites-label">Favorite songs</span></button>
+        <div id="home-shelves"></div>
+        <p id="home-status" role="status"></p>
+        <button id="home-retry" type="button" hidden>Try again</button>
+      </section>
+      <section id="search-panel" aria-labelledby="search-heading" hidden>
+        <h1 id="search-heading">Search</h1>
+        <form id="search">
+          <label class="sr-only" id="search-label" for="query">Search the library</label>
+          <input id="query" type="search" maxlength="128" autocomplete="off" placeholder="Songs, artists, albums">
+          <button id="find" class="primary">Search</button>
+        </form>
+        <div id="search-filters" class="chips" aria-label="Filter search results"></div>
+        <p id="search-status" role="status"></p>
+        <div id="search-results"></div>
+        <div id="recent-searches"></div>
+      </section>
+      <section id="library-panel" aria-labelledby="library-heading" hidden>
+        <h1 id="library-heading">Library</h1>
+        <div id="library-filters" class="chips" aria-label="Library sections"></div>
+        <button id="shuffle" type="button" class="primary">Shuffle favorites</button>
+        <p id="library-status" role="status"></p>
+        <ul id="library-results" class="tracks"></ul>
+        <button id="library-more" type="button" hidden>Load more</button>
+      </section>
+      <section id="detail-panel" aria-labelledby="detail-title" hidden>
+        <button id="detail-back" type="button" class="quiet">← Back</button>
+        <div class="collection">
+          <div id="detail-cover" class="cover"><span aria-hidden="true">♫</span><img id="detail-image" alt="" hidden></div>
+          <div><p id="detail-kind" class="kicker"></p><h1 id="detail-title"></h1><p id="detail-meta" class="muted"></p></div>
+        </div>
+        <div class="actions" id="detail-actions">
+          <button id="detail-play" type="button" class="primary">Play</button>
+          <button id="detail-shuffle" type="button">Shuffle</button>
+          <button id="detail-queue" type="button">Queue</button>
+        </div>
+        <ul id="detail-tracks" class="tracks"></ul>
+      </section>
+    </div>
+  </main>
+  <footer id="dock" hidden>
+    <div id="feedback" hidden>
+      <span id="message" role="status" aria-live="polite"></span>
+      <button id="feedback-queue" type="button" hidden>View queue</button>
+      <button id="feedback-undo" type="button" hidden>Undo</button>
+      <button id="feedback-close" type="button" class="icon" aria-label="Dismiss">×</button>
+    </div>
+    <div class="mini">
+      <button id="open-player" type="button" class="mini-track">
+        <span class="cover"><span aria-hidden="true">♫</span><img id="mini-image" alt="" hidden></span>
+        <span class="track-copy"><strong id="mini-title"></strong><small id="mini-artist"></small></span>
+      </button>
+      <button id="mini-toggle" type="button" class="icon transport-toggle" aria-label="Play">▶</button>
+      <button id="mini-next" type="button" class="icon" aria-label="Next">⏭</button>
+      <button id="queue-toggle" type="button" class="queue-shortcut" aria-label="Up Next"><span aria-hidden="true">☰</span><span id="queue-count"></span></button>
+      <div id="mini-progress"></div>
+    </div>
+    <nav id="bottom-nav" aria-label="Remote navigation">
+      <button id="home-tab" type="button" aria-current="page"><span aria-hidden="true">⌂</span><span id="home-tab-label">Home</span></button>
+      <button id="search-tab" type="button"><span aria-hidden="true">⌕</span><span id="search-tab-label">Search</span></button>
+      <button id="library-tab" type="button"><span aria-hidden="true">▤</span><span id="library-tab-label">Library</span></button>
+    </nav>
+  </footer>
+</div>
+<aside id="queue-panel" class="sheet" aria-labelledby="queue-heading" hidden>
+  <header class="sheet-heading"><h2 id="queue-heading">Up Next</h2><button id="queue-close" type="button" class="icon" aria-label="Close queue">×</button></header>
+  <p id="queue-feedback" role="status"></p>
+  <p id="queue-status" role="status"></p>
+  <button id="queue-retry" type="button" hidden>Try again</button>
+  <div id="queue-current"></div>
+  <ol id="queue-tracks" class="tracks"></ol>
+  <details id="queue-played" hidden><summary id="played-title">Played</summary><ol id="played-tracks" class="tracks"></ol></details>
+  <div id="queue-actions" class="actions" hidden>
+    <button id="queue-clear" type="button">Clear upcoming</button>
+    <button id="queue-save" type="button">Save as playlist</button>
+    <button id="queue-undo" type="button" hidden>Undo</button>
+  </div>
+</aside>
+<button id="queue-scrim" type="button" tabindex="-1" aria-hidden="true" hidden></button>
+<dialog id="player" class="sheet" aria-labelledby="player-heading">
+  <header class="sheet-heading"><h2 id="player-heading">Now Playing</h2><button id="player-close" type="button" class="icon" aria-label="Close player">×</button></header>
+  <div class="player-content">
+    <div id="player-cover" class="cover"><span aria-hidden="true">♫</span><img id="player-image" alt="" hidden></div>
+    <div class="player-meta">
+      <div><h3 id="title"></h3><p id="artist"></p></div>
+      <button id="favorite-track" type="button" class="icon" aria-label="Add favorite" aria-pressed="false">♡</button>
+    </div>
+    <div class="timeline">
+      <input id="seek" type="range" min="0" max="1" value="0" aria-label="Playback position" disabled>
+      <div><span id="elapsed">0:00</span><span id="duration">0:00</span></div>
+    </div>
+    <div class="transport">
+      <button id="previous" type="button" class="icon" aria-label="Previous">⏮</button>
+      <button id="toggle" type="button" class="icon transport-toggle" aria-label="Play">▶</button>
+      <button id="next" type="button" class="icon" aria-label="Next">⏭</button>
+    </div>
+    <p id="player-feedback" role="status"></p>
+    <div class="actions player-actions">
+      <button id="open-lyrics" type="button">Lyrics</button><button id="player-queue" type="button">Up Next</button><button id="player-more" type="button" aria-label="More playback actions">⋯</button>
+    </div>
+  </div>
+</dialog>
+<dialog id="lyrics-panel" class="sheet" aria-labelledby="lyrics-title">
+  <header class="sheet-heading"><div><h2 id="lyrics-title">Lyrics</h2><p id="lyrics-track" class="muted"></p></div><button id="lyrics-close" type="button" class="icon" aria-label="Close lyrics">×</button></header>
+  <p id="lyrics-status" role="status" hidden></p>
+  <ol id="lyrics-lines" tabindex="0" aria-labelledby="lyrics-title" hidden></ol>
+  <button id="lyrics-follow" type="button" hidden>Resume follow</button>
+  <button id="lyrics-retry" type="button" hidden>Try again</button>
+</dialog>
+<dialog id="menu" class="sheet menu" aria-labelledby="menu-title">
+  <header class="sheet-heading"><h2 id="menu-title"></h2><button id="menu-close" type="button" class="icon" aria-label="Close actions">×</button></header>
+  <div id="menu-actions"></div>
+</dialog>
+<dialog id="confirm" class="sheet menu" aria-labelledby="confirm-title">
+  <form id="confirm-form">
+    <h2 id="confirm-title"></h2><p id="confirm-description"></p>
+    <label id="playlist-name-label" for="playlist-name" hidden>Playlist name</label>
+    <input id="playlist-name" maxlength="32" hidden>
+    <div class="actions"><button id="confirm-cancel" type="button">Cancel</button><button id="confirm-accept" class="primary">Continue</button></div>
+  </form>
+</dialog>
 <script src="/app.js"></script>
+</body>
 </html>
