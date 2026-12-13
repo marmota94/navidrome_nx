@@ -222,6 +222,11 @@ public:
         perform("createPlaylist", params, salt, output, true);
         response(output.bytes);
     }
+    void updatePlaylist(const std::vector<std::pair<std::string, std::string>>& params, const std::string& salt) const {
+        Transfer output{{}, 4 * 1024 * 1024};
+        perform("updatePlaylist", params, salt, output, true);
+        response(output.bytes);
+    }
     // Hands the body to `sink` as it arrives; setting `stop` aborts the transfer.
     void download(const std::string& endpoint, const std::vector<std::pair<std::string, std::string>>& params,
         const std::string& salt, size_t limit, std::function<bool(const char*, size_t)> sink,

@@ -31,6 +31,8 @@ g++ -std=c++17 -Wall -Wextra -Werror -Isrc tests/lyric_emphasis_test.cpp -o /tmp
 
 g++ -std=c++17 -Wall -Wextra -Werror -Isrc tests/song_cache_test.cpp -lcurl -ljansson -lmbedcrypto -pthread -o /tmp/song_cache_test
 /tmp/song_cache_test
+g++ -std=c++17 -Wall -Wextra -Werror -Isrc tests/listening_session_test.cpp -lcurl -ljansson -lmbedcrypto -pthread -o /tmp/listening_session_test
+/tmp/listening_session_test
 g++ -std=c++17 -Wall -Wextra -Werror -Isrc tests/lyrics_navigation_test.cpp -o /tmp/lyrics_navigation_test
 /tmp/lyrics_navigation_test
 g++ -std=c++17 -Wall -Wextra -Werror -Isrc tests/warp_test.cpp -o /tmp/warp_test

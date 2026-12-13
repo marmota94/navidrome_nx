@@ -4,8 +4,10 @@
 #include <map>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 struct HttpError { int status; };
+inline constexpr size_t RemoteCommandBodyLimit = 80 * 1024;
 struct RemoteRequest {
     std::string method, path, body;
     std::map<std::string, std::string> headers;
@@ -47,7 +49,7 @@ inline bool parseRemoteRequest(const std::string& wire, RemoteRequest& request) 
         for (char c : cl->second) {
             if (c < '0' || c > '9') throw HttpError{400};
             length = length * 10 + static_cast<size_t>(c - '0');
-            if (length > 2048) throw HttpError{413};
+            if (length > (request.path == "/api/command" ? RemoteCommandBodyLimit : 2048)) throw HttpError{413};
         }
     }
     if (request.method == "POST" && cl == request.headers.end()) throw HttpError{411};
@@ -89,11 +91,13 @@ inline bool remoteAuthorized(const RemoteRequest& request, const std::string& to
 struct RemoteCommand {
     std::string action, value, searchType = "song";
     json_int_t revision = 0, position = 0, destination = 0;
-    std::string receipt{}, kind{}, mode{};
-    bool checkedRevision = false;
+    std::string receipt{}, kind{}, mode{}, name{}, sourceId{}, targetId{};
+    std::vector<std::string> ids{};
+    unsigned minutes = 0, percent = 0;
+    bool checkedRevision = false, muted = false, guest = false;
 };
 inline RemoteCommand parseRemoteCommand(const std::string& body) {
-    if (body.size() > 2048) throw HttpError{413};
+    if (body.size() > RemoteCommandBodyLimit) throw HttpError{413};
     auto root = json_loadb(body.data(), body.size(), JSON_REJECT_DUPLICATES, nullptr);
     if (!json_is_object(root)) { json_decref(root); throw HttpError{400}; }
     auto action = json_string_value(json_object_get(root, "action"));
@@ -119,13 +123,54 @@ inline RemoteCommand parseRemoteCommand(const std::string& body) {
     command.kind = field("kind", 16);
     command.mode = field("mode", 16);
     if (!command.kind.empty() && command.kind != "album" && command.kind != "artist" && command.kind != "playlist") reject();
-    if (!command.mode.empty() && command.mode != "play" && command.mode != "shuffle"
-        && command.mode != "next" && command.mode != "append") reject();
+    const bool hasBatch = command.action == "enqueue_batch" || command.action == "playlist_append";
+    if (!hasBatch && body.size() > 2048) { json_decref(root); throw HttpError{413}; }
+    if (hasBatch) {
+        const auto list = json_object_get(root, "ids");
+        if (!json_is_array(list) || !json_array_size(list) || json_array_size(list) > 50) reject();
+        size_t index;
+        json_t* item;
+        json_array_foreach(list, index, item) {
+            const auto id = json_string_value(item);
+            if (!id || !*id || json_string_length(item) > 256 || std::string(id).size() != json_string_length(item)) reject();
+            command.ids.emplace_back(id);
+        }
+    }
     if (json_object_get(root, "revision")) {
         command.checkedRevision = true;
         command.revision = number("revision");
     }
-    if (command.action == "queue_play" || command.action == "queue_remove" || command.action == "queue_up"
+    if (command.action == "enqueue_batch") {
+        if (command.mode != "next" && command.mode != "append") reject();
+    } else if (command.action == "playlist_append" || command.action == "playlist_rename" || command.action == "playlist_reorder") {
+        command.value = field("id", 256, true);
+        if (command.action == "playlist_rename") command.name = field("name", 128, true);
+        if (command.action == "playlist_reorder") {
+            command.position = number("position");
+            command.destination = number("destination");
+            command.sourceId = field("sourceId", 256, true);
+            command.targetId = field("targetId", 256, true);
+        }
+    } else if (command.action == "song_radio" || command.action == "shuffle_upcoming") {
+        if (!command.checkedRevision) reject();
+        if (command.action == "song_radio") command.value = field("id", 256, true);
+    } else if (command.action == "repeat") {
+        if (command.mode != "off" && command.mode != "one" && command.mode != "queue") reject();
+    } else if (command.action == "sleep_timer") {
+        if (command.mode == "minutes") {
+            const auto minutes = number("minutes");
+            if (minutes != 15 && minutes != 30 && minutes != 60) reject();
+            command.minutes = static_cast<unsigned>(minutes);
+        } else if (command.mode != "off" && command.mode != "track" && command.mode != "queue") reject();
+    } else if (command.action == "volume") {
+        const auto percent = number("percent");
+        if (percent > 100) reject();
+        command.percent = static_cast<unsigned>(percent);
+    } else if (command.action == "mute") {
+        const auto muted = json_object_get(root, "muted");
+        if (!json_is_boolean(muted)) reject();
+        command.muted = json_is_true(muted);
+    } else if (command.action == "queue_play" || command.action == "queue_remove" || command.action == "queue_up"
         || command.action == "queue_down" || command.action == "queue_move") {
         if (!command.checkedRevision) reject();
         command.position = number("position");
@@ -147,16 +192,24 @@ inline RemoteCommand parseRemoteCommand(const std::string& body) {
         || command.action == "play_next" || command.action == "collection" || command.action == "star"
         || command.action == "unstar") {
         command.value = field("id", 256, true);
-        if (command.action == "collection" && ((command.kind != "album" && command.kind != "playlist") || command.mode.empty())) reject();
+        if (command.action == "collection" && ((command.kind != "album" && command.kind != "playlist")
+            || (command.mode != "play" && command.mode != "shuffle" && command.mode != "next" && command.mode != "append"))) reject();
     } else if (command.action == "library") {
         if (command.kind.empty()) reject();
         if (json_object_get(root, "position")) command.position = number("position");
         if (command.position > 50000) reject();
     } else if (command.action != "previous" && command.action != "next" && command.action != "toggle"
         && command.action != "stop" && command.action != "favorites" && command.action != "shuffle"
-        && command.action != "browse_back" && command.action != "home") {
+        && command.action != "browse_back" && command.action != "home" && command.action != "resume_listening"
+        && command.action != "guest_enable" && command.action != "guest_disable") {
         reject();
     }
     json_decref(root);
     return command;
+}
+
+inline bool remoteGuestCanRun(const RemoteCommand& command) {
+    return command.action == "search" || command.action == "library" || command.action == "open"
+        || command.action == "home" || command.action == "favorites" || command.action == "enqueue"
+        || (command.action == "enqueue_batch" && command.mode == "append");
 }

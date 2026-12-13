@@ -42,8 +42,8 @@ Artists, Albums, and Songs have separate search/order/view choices while the app
 is open. Collections use pages of 50. Artist/song sorting covers the complete
 matching result, up to 50,000 entries; initial loading can take longer on large
 libraries. Playlists queue their complete server-ordered track list. Favorites
-includes **Shuffle all** across all favorite-song pages. Playlist editing and
-changing stars remain in Navidrome. Favorite-song rows include album-art
+includes **Shuffle all** across all favorite-song pages. The web remote can
+edit playlists and change song favorites. Favorite-song rows include album-art
 thumbnails next to their track numbers.
 
 Home's Most played and Play again shelves use the server's frequent/recent album
@@ -272,6 +272,20 @@ The mini-player stays available while browsing. Open **Up Next** to reorder
 tracks, undo the last queue edit when offered, clear upcoming tracks, or save
 the queue as a Navidrome playlist. Open the full player for synced lyrics,
 favorite controls, and seeking once the current track has buffered.
+
+Choose **Select tracks** in a song list to collect tracks across pages and queue
+them together or add them to an existing playlist. Open a playlist in **Library**
+to rename it or change track order from each track's menu. **Play similar tracks**
+starts a radio queue using Navidrome recommendations when available.
+
+Use **Resume listening** on Home to reopen the last saved queue. The expanded
+player has repeat, mute, and a sleep timer that runs on the Switch. The
+mini-player volume controls the app's audio. In **Up Next**, **Shuffle upcoming**
+keeps the current track in place.
+
+Open **Guest DJ mode** from the connection menu to share a separate QR code.
+Guests can browse and add tracks to the end of the queue. Close guest access
+from the same menu to revoke the invite.
 
 Audio plays on the Switch and the app must remain open. Navidrome credentials
 are never sent to the browser. Pairing changes when the app restarts or the

@@ -69,6 +69,7 @@ main { max-width: 1050px; padding: 24px max(16px, env(safe-area-inset-right)) ca
 #pair-status:not(:empty) { margin-top: 12px; }
 .session-card { width: 100%; display: grid; gap: 6px; text-align: left; padding: 22px; background: linear-gradient(120deg,#3d4f29,#242c20 75%); border-radius: 18px; }
 .session-card strong { font-size: clamp(1.28rem, 5vw, 1.85rem); overflow-wrap: anywhere; }
+.resume-card { margin-bottom: 12px; }
 #home-playing { color: var(--active); font-weight: 700; }
 #home-artist { color: var(--muted); }
 .shortcut { margin-top: 14px; }
@@ -88,10 +89,13 @@ main { max-width: 1050px; padding: 24px max(16px, env(safe-area-inset-right)) ca
 .track.swipeable { overflow: hidden; border-radius: 10px; touch-action: pan-y pinch-zoom; }
 .track.swipeable button:focus-visible { outline-offset: -3px; }
 .swipe-background { position: absolute; inset: 0; display: flex; align-items: center; padding-inline: 12px; color: #202813; background: var(--active); font-weight: 760; border-radius: 10px; }
-.track-body .track-play { flex: 1; display: flex; align-items: center; gap: 12px; text-align: start; min-width: 0; min-height: 58px; padding: 8px; background: transparent; border-color: transparent; }
-.track-body .track-play:hover { background: var(--surface); }
+.track-body .track-play { flex: 1; display: flex; align-items: center; gap: 12px; text-align: start; min-width: 0; min-height: 58px; padding: 8px; background: transparent; border: 1px solid transparent; border-radius: 12px; }
+.track-body button.track-play:hover { background: var(--surface); }
 .track-copy { display: block; flex: 1; min-width: 0; overflow-wrap: anywhere; }
 .track-index { flex: 0 0 2ch; color: var(--muted); text-align: end; }
+.track-select-mark { flex: none; display: grid; place-content: center; width: 22px; height: 22px; border: 1px solid var(--muted); border-radius: 5px; }
+.track-play[aria-pressed=true] .track-select-mark { background: var(--active); border-color: var(--active); color: #202813; }
+.track-play[aria-pressed=true] { background: var(--raised); }
 .track-actions { background: transparent; border-color: transparent; align-self: center; }
 .collection { display: flex; align-items: center; gap: clamp(12px, 5vw, 26px); margin: 14px 0 22px; }
 .collection h1 { margin: 6px 0 10px; }
@@ -112,6 +116,9 @@ main { max-width: 1050px; padding: 24px max(16px, env(safe-area-inset-right)) ca
 #bottom-nav button span:first-child { font-size: 1.3rem; }
 #bottom-nav [aria-current=page] { color: var(--active); font-weight: 750; }
 #feedback { position: absolute; inset: auto 8px calc(100% + 7px); display: flex; align-items: center; gap: 6px; width: min(calc(100% - 16px), 610px); margin-inline: auto; padding: 4px 7px 4px 13px; background: #2d3a23; border: 1px solid var(--line); border-radius: 12px; }
+#selection-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; width: min(100%, 1020px); margin-inline: auto; padding: 8px 2px; border-bottom: 1px solid var(--line); }
+#selection-count { flex: 1; min-width: max-content; color: var(--muted); font-size: .88rem; }
+body:has(#selection-bar:not([hidden])) main { padding-bottom: calc(var(--dock) + 122px); }
 #message { flex: 1; color: #faf7ef; font-size: .88rem; }
 .sheet { color: inherit; background: var(--surface); border: 1px solid var(--line); padding: 16px; border-radius: 18px; }
 .sheet-heading { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 12px; }
@@ -121,7 +128,7 @@ dialog::backdrop, #queue-scrim { background: #080b08ae; }
 #queue-panel { position: fixed; z-index: 5; inset: auto 0 0; max-height: 83dvh; overflow: auto; overscroll-behavior: contain; border-radius: 18px 18px 0 0; padding-bottom: max(18px, env(safe-area-inset-bottom)); }
 #queue-panel .track-body { background: var(--surface); }
 #queue-current { padding: 12px; background: #304124; border-radius: 10px; margin: 8px 0; }
-#queue-feedback:not(:empty), #player-feedback:not(:empty) { padding: 8px; margin-bottom: 8px; border-radius: 8px; background: #304124; color: #faf7ef; }
+#queue-feedback:not(:empty), #player-feedback:not(:empty), #volume-feedback:not(:empty), #guest-feedback:not(:empty) { padding: 8px; margin-bottom: 8px; border-radius: 8px; background: #304124; color: #faf7ef; }
 #queue-current:empty, [role=status]:empty { display: none; }
 #queue-current strong, #queue-current small { display: block; }
 #queue-current small { margin-bottom: 3px; }
@@ -135,16 +142,22 @@ dialog::backdrop, #queue-scrim { background: #080b08ae; }
 #artist { color: var(--muted); }
 #favorite-track[aria-pressed=true] { color: var(--active); }
 .timeline { margin-top: 12px; }
-.timeline input { width: 100%; min-height: 36px; accent-color: var(--active); }
+.timeline input, .volume-controls input { width: 100%; min-height: 36px; accent-color: var(--active); }
 .timeline div { display: flex; justify-content: space-between; color: var(--muted); font-size: .85rem; }
+.volume-controls { display: flex; align-items: center; gap: 12px; margin-bottom: 12px; }
+.volume-controls output { min-width: 5ch; font-variant-numeric: tabular-nums; text-align: end; }
+#guest-qr { display: block; width: min(220px, 100%); height: auto; border-radius: 8px; margin: 14px auto; }
+#guest-link { display: block; color: var(--active); overflow-wrap: anywhere; text-align: center; margin-bottom: 14px; }
+#mini-volume { font-size: .9rem; }
+.selection-toggle[aria-pressed=true], #mute-volume[aria-pressed=true] { border-color: var(--active); color: var(--active); }
 .transport, .player-actions { display: flex; justify-content: center; gap: 14px; margin-top: 12px; }
 .transport button { width: 55px; height: 50px; }
 #lyrics-lines { padding: 8px 0; max-height: 60dvh; overflow: auto; overscroll-behavior: contain; list-style: none; text-align: center; }
 #lyrics-lines li { padding: 10px 8px; color: var(--muted); white-space: pre-wrap; overflow-wrap: anywhere; }
 #lyrics-lines [aria-current=true] { color: var(--active); font-weight: 800; font-size: 1.14rem; }
 #lyrics-follow { width: 100%; }
-.menu #menu-actions { display: grid; gap: 6px; }
-.menu #menu-actions button { text-align: start; }
+.menu #menu-actions, #playlist-choices { display: grid; gap: 6px; }
+.menu #menu-actions button, #playlist-choices button { text-align: start; }
 #confirm-description, #playlist-name-label { display: block; margin: 8px 0; }
 @media (max-width: 699px) {
   dialog.sheet { position: fixed; inset: auto 0 0; margin: 0; width: 100%; max-width: none; border-radius: 18px 18px 0 0; padding-bottom: max(16px, env(safe-area-inset-bottom)); }

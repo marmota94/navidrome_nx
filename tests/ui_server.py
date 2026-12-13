@@ -42,7 +42,8 @@ class Server(http.server.BaseHTTPRequestHandler):
     def log_message(self, *_):
         pass
     def do_POST(self):
-        if not self.path.split('?', 1)[0].endswith('/createPlaylist.view'):
+        endpoint = urllib.parse.urlsplit(self.path).path.split('/')[-1]
+        if endpoint not in ('createPlaylist.view', 'updatePlaylist.view'):
             self.send_error(405)
             return
         if self.headers.get_content_type() != 'application/x-www-form-urlencoded':
@@ -75,7 +76,8 @@ class Server(http.server.BaseHTTPRequestHandler):
             term = query.get('query', [''])[0].lower().strip('"')
             result = {}
             for kind, values in [('artist', ARTISTS), ('song', SONGS), ('album', ALBUMS)]:
-                matches = [item for item in values if term in item.get('title', item.get('name', '')).lower()]
+                matches = [item for item in values if term in ' '.join(
+                    (item.get('title', item.get('name', '')), item.get('artist', ''))).lower()]
                 offset = int(query.get(kind+'Offset', ['0'])[0]); count = int(query.get(kind+'Count', ['0'])[0])
                 result[kind] = matches[offset:offset+count]
             body['searchResult3'] = result
@@ -89,22 +91,39 @@ class Server(http.server.BaseHTTPRequestHandler):
             body['artist'] = dict(entry, album=ALBUMS[:4])
         elif endpoint == 'getSong':
             body['song'] = next((song for song in PLAYLIST if [song['id']] == query.get('id')), {})
+        elif endpoint == 'getSimilarSongs2':
+            body['similarSongs2'] = {'song': [PLAYLIST[i] for i in (0, 3, 6, 3)]} if query.get('id') == ['song-0'] else {'song': []}
         elif endpoint == 'getPlaylists':
-            body['playlists'] = {'playlist': [PLAYLIST_INFO, *self.server.saved_playlists.values()]}
+            playlists = {'playlist-0': PLAYLIST_INFO, **self.server.saved_playlists}
+            body['playlists'] = {'playlist': [{field: value for field, value in entry.items() if field != 'entry'}
+                                             for entry in playlists.values()]}
         elif endpoint == 'getPlaylist':
             key = query.get('id', [''])[0]
             body['playlist'] = self.server.saved_playlists.get(key, dict(PLAYLIST_INFO, entry=PLAYLIST))
-        elif endpoint == 'createPlaylist':
+        elif endpoint in ('createPlaylist', 'updatePlaylist'):
             tracks = {song['id']: song for song in PLAYLIST}
             name = query.get('name', [''])[0]
-            song_ids = query.get('songId', [])
-            if not name or not song_ids or any(song_id not in tracks for song_id in song_ids):
+            key = query.get('playlistId', [''])[0]
+            playlist = self.server.saved_playlists.get(key)
+            if key == 'playlist-0' and playlist is None:
+                playlist = dict(PLAYLIST_INFO, entry=PLAYLIST)
+            song_ids = query.get('songIdToAdd' if endpoint == 'updatePlaylist' else 'songId', [])
+            if (key and playlist is None or not key and (endpoint == 'updatePlaylist' or not name)
+                    or any(song_id not in tracks for song_id in song_ids)):
                 self.send_error(400)
                 return
-            key = f'saved-playlist-{len(self.server.saved_playlists)}'
-            self.server.saved_playlists[key] = {'id': key, 'name': name, 'songCount': len(song_ids),
-                                                'entry': [tracks[song_id] for song_id in song_ids]}
-            body['playlist'] = self.server.saved_playlists[key]
+            updated = [tracks[song_id] for song_id in song_ids]
+            if endpoint == 'updatePlaylist':
+                updated = playlist['entry'] + updated
+            if not key:
+                number = sum(key.startswith('saved-playlist-') for key in self.server.saved_playlists)
+                key = f'saved-playlist-{number}'
+            elif endpoint == 'createPlaylist':
+                name = playlist['name']
+            self.server.saved_playlists[key] = dict(playlist or {}, id=key, name=name or playlist['name'],
+                                                    songCount=len(updated), entry=updated)
+            if endpoint == 'createPlaylist':
+                body['playlist'] = self.server.saved_playlists[key]
         elif endpoint == 'getLyricsBySongId' and query.get('id') != ['song-2']:
             body['lyricsList'] = {'structuredLyrics': [{'synced': True, 'line': [{'start': i * 1000, 'value': f'Lyrics line {i+1}'} for i in range(24)]}]}
         elif endpoint == 'getLyrics' and query.get('title') == ['Track 02']:

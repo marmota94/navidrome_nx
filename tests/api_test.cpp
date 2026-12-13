@@ -165,6 +165,9 @@ int main(int argc, char** argv) {
         assert(playlistTracks.size() == 2 && playlistTracks[0].kind == EntryKind::Song && playlistTracks[0].id == "first" && playlistTracks[1].id == "second");
         assert(audioDetails(playlistTracks[0]) == "FLAC · 900 kbps");
         assert(Api::entries(playlistReply2.get(), "missing", "entry").empty());
+        api.updatePlaylist({{"playlistId", "playlist /&"}, {"name", "Tarde + música"},
+            {"songIdToAdd", "second /&"}, {"songIdToAdd", "first"}, {"songIdToAdd", "first"}}, "fixed-salt");
+        fails([&] { api.updatePlaylist({{"playlistId", "wrong"}}, "fixed-salt"); });
         const auto home = fetchHome(api, [] { return "fixed-salt"; });
         assert(home.size() == 5 && home[0].entries[0].id == "frequent");
         assert(home[0].entries[0].kind == EntryKind::Album);

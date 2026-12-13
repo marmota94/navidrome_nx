@@ -1,5 +1,6 @@
 #pragma once
 #include <arpa/inet.h>
+#include <algorithm>
 #include <sys/select.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -32,6 +33,8 @@ class RemoteServer {
     std::thread worker;
     std::mutex mutex;
     std::deque<RemoteCommand> commands;
+    std::string guestToken, guestCodeImage;
+    json_int_t guestRevision = 0;
     std::string state = "{\"busy\":true}";
     std::string code, token, host, assets;
     unsigned failedPairings = 0;
@@ -93,6 +96,8 @@ class RemoteServer {
                 wire.append(buffer, static_cast<size_t>(count));
             }
             if (request.headers["host"] != host) throw HttpError{403};
+            const bool guestInfo = request.path == "/api/guest";
+            const bool guestQr = request.path.rfind("/api/guest-qr/", 0) == 0;
             const bool favoritesRequest = request.path.rfind("/api/favorites/", 0) == 0;
             const bool lyricsRequest = request.path.rfind("/api/lyrics/", 0) == 0;
             const bool queueRequest = request.path.rfind("/api/queue/", 0) == 0;
@@ -100,9 +105,28 @@ class RemoteServer {
             const bool artRequest = request.path.rfind("/api/art/", 0) == 0;
             if (request.path == "/api/pair") {
                 pair(client, request);
-            } else if (request.path == "/api/state" || request.path == "/api/command" || favoritesRequest || lyricsRequest || queueRequest || artRequest || resultRequest) {
-                if (!remoteAuthorized(request, token, host)) throw HttpError{401};
-                if (request.path == "/api/state" && request.method == "GET") {
+            } else if (request.path == "/api/state" || request.path == "/api/command" || favoritesRequest ||
+                       lyricsRequest || queueRequest || artRequest || resultRequest || guestInfo || guestQr) {
+                const bool owner = remoteAuthorized(request, token, host);
+                bool guest = false;
+                if (!owner) {
+                    std::lock_guard<std::mutex> lock(mutex);
+                    guest = !guestToken.empty() && remoteAuthorized(request, guestToken, host);
+                }
+                if (!owner && !guest) throw HttpError{401};
+                if (guestInfo || guestQr) {
+                    if (!owner) throw HttpError{403};
+                    if (request.method != "GET") throw HttpError{405};
+                    std::string body;
+                    {
+                        std::lock_guard<std::mutex> lock(mutex);
+                        if (guestToken.empty()) throw HttpError{404};
+                        const auto imagePath = "/api/guest-qr/" + std::to_string(guestRevision);
+                        if (guestQr && request.path != imagePath) throw HttpError{404};
+                        body = guestQr ? guestCodeImage : "{\"url\":\"" + guestUrl(guestToken) + "\",\"qr\":\"" + imagePath + "\"}";
+                    }
+                    respond(client, 200, guestQr ? "image/svg+xml" : "application/json", body);
+                } else if (request.path == "/api/state" && request.method == "GET") {
                     std::string snapshot;
                     { std::lock_guard<std::mutex> lock(mutex); snapshot = state; }
                     respond(client, 200, "application/json; charset=utf-8", snapshot);
@@ -129,9 +153,15 @@ class RemoteServer {
                 } else if (request.path == "/api/command" && request.method == "POST") {
                     if (request.headers["content-type"].rfind("application/json", 0) != 0) throw HttpError{415};
                     auto command = parseRemoteCommand(request.body);
-                    { std::lock_guard<std::mutex> lock(mutex);
-                      if (commands.size() >= 16) throw HttpError{429};
-                      commands.push_back(std::move(command)); }
+                    if (guest && !remoteGuestCanRun(command)) throw HttpError{403};
+                    command.guest = guest;
+                    {
+                        std::lock_guard<std::mutex> lock(mutex);
+                        if (guest && (guestToken.empty() || !remoteAuthorized(request, guestToken, host))) throw HttpError{401};
+                        if (commands.size() >= (guest ? 12 : 16)) throw HttpError{429};
+                        if (command.action == "guest_disable") commands.push_front(std::move(command));
+                        else commands.push_back(std::move(command));
+                    }
                     respond(client, 202, "application/json", "{\"accepted\":true}");
                 } else throw HttpError{405};
             } else {
@@ -189,13 +219,31 @@ public:
         if (worker.joinable()) worker.join();
         if (listener >= 0) close(listener);
         listener = -1;
-        std::lock_guard<std::mutex> lock(mutex); commands.clear(); favorites.reset(); lyrics.reset(); queue.reset(); playerArt.reset(); collectionArt.reset(); results.clear();
+        std::lock_guard<std::mutex> lock(mutex); commands.clear(); guestToken.clear(); guestCodeImage.clear(); favorites.reset(); lyrics.reset(); queue.reset(); playerArt.reset(); collectionArt.reset(); results.clear();
     }
     bool running() const { return active; }
     unsigned short port() const { return listenPort; }
     std::string url() const { return "http://" + host; }
     const std::string& pairingCode() const { return code; }
     const std::string& pairingToken() const { return token; }
+    std::string guestUrl(const std::string& invite) const { return url() + "/#guest=" + invite; }
+    bool guestEnabled() {
+        std::lock_guard<std::mutex> lock(mutex);
+        return !guestToken.empty();
+    }
+    json_int_t guestInviteRevision() {
+        std::lock_guard<std::mutex> lock(mutex);
+        return guestRevision;
+    }
+    void setGuestInvite(std::string invite, std::string image) {
+        std::lock_guard<std::mutex> lock(mutex);
+        ++guestRevision;
+        guestToken = std::move(invite);
+        guestCodeImage = std::move(image);
+        commands.erase(std::remove_if(commands.begin(), commands.end(), [](const RemoteCommand& command) {
+            return command.guest;
+        }), commands.end());
+    }
     void publish(std::string snapshot, std::shared_ptr<const RemoteFavoritePages> pages = {},
         std::shared_ptr<const RemoteDocument> lyricsDocument = {}, std::shared_ptr<const RemoteDocument> queueDocument = {},
         std::shared_ptr<const RemoteDocument> playerArtwork = {}, std::shared_ptr<const RemoteDocument> collectionArtwork = {},

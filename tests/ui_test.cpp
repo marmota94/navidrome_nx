@@ -373,13 +373,13 @@ AURORE_TEST(all_app_screens) {
             std::unique_ptr<char, decltype(&std::free)> encoded(json_dumps(body.get(), JSON_COMPACT), std::free);
             send(encoded.get());
         };
-        auto queueState = [&](int count, int position, const char* currentId, json_int_t after = 0) {
+        auto queueState = [&](int count, int position, const char* currentId, json_int_t after = 0, bool playing = true) {
             Json snapshot = jsonOwner(nullptr);
             AURORE_CHECK(wait([&] {
                 const auto state = request("/api/state");
                 const auto id = json_string_value(json_object_get(json_object_get(state.get(), "current"), "id"));
                 const auto queue = json_object_get(state.get(), "queue");
-                if (!id || std::string_view(id) != currentId || !json_is_true(json_object_get(state.get(), "playing"))
+                if (!id || std::string_view(id) != currentId || json_is_true(json_object_get(state.get(), "playing")) != playing
                     || json_integer_value(json_object_get(queue, "count")) != count
                     || json_integer_value(json_object_get(queue, "position")) != position
                     || json_integer_value(json_object_get(queue, "revision")) <= after) return false;
@@ -467,6 +467,109 @@ AURORE_TEST(all_app_screens) {
                     }
                 }
             }
+        }
+        send(R"({"action":"stop","receipt":"before-session-options"})");
+        complete("before-session-options");
+        const auto beforeBatch = request("/api/state");
+        const auto queueBeforeBatch = json_object_get(beforeBatch.get(), "queue");
+        const auto beforeCount = json_integer_value(json_object_get(queueBeforeBatch, "count"));
+        const auto beforePosition = json_integer_value(json_object_get(queueBeforeBatch, "position"));
+        const auto playingId = json_string_value(json_object_get(json_object_get(beforeBatch.get(), "current"), "id"));
+        AURORE_CHECK(playingId != nullptr);
+
+        send(R"({"action":"enqueue_batch","mode":"next","ids":["song-71","song-70"],"receipt":"batch-next"})");
+        complete("batch-next");
+        const auto inserted = playingId ? queueState(beforeCount + 2, beforePosition, playingId, 0, false) : jsonOwner(nullptr);
+        if (inserted) {
+            auto tracks = tracksForQueue(inserted);
+            AURORE_CHECK(trackId(tracks.get(), beforePosition + 1) == "song-71");
+            AURORE_CHECK(trackId(tracks.get(), beforePosition + 2) == "song-70");
+            queueCommand("shuffle_upcoming", queueRevision(inserted), "shuffle-tail");
+            complete("shuffle-tail");
+            const auto shuffled = queueState(beforeCount + 2, beforePosition, playingId, queueRevision(inserted), false);
+            if (shuffled) {
+                const auto updated = tracksForQueue(shuffled);
+                auto upcoming = [&](const Json& list) {
+                    std::multiset<std::string> ids;
+                    for (size_t i = beforePosition + 1; i < json_array_size(list.get()); ++i) ids.emplace(trackId(list.get(), i));
+                    return ids;
+                };
+                AURORE_CHECK(upcoming(tracks) == upcoming(updated));
+            }
+        }
+        send(R"({"action":"repeat","mode":"one","receipt":"repeat-one"})");
+        complete("repeat-one");
+        send(R"({"action":"sleep_timer","mode":"minutes","minutes":15,"receipt":"sleep-fifteen"})");
+        complete("sleep-fifteen");
+        send(R"({"action":"volume","percent":37,"receipt":"volume-level"})");
+        complete("volume-level");
+        send(R"({"action":"mute","muted":true,"receipt":"mute-output"})");
+        complete("mute-output");
+        const auto optionsState = request("/api/state");
+        const auto repeated = json_string_value(json_object_get(optionsState.get(), "repeat"));
+        AURORE_CHECK(repeated && std::string_view(repeated) == "one");
+        AURORE_CHECK(json_integer_value(json_object_get(json_object_get(optionsState.get(), "sleep"), "remaining")) > 0);
+        AURORE_CHECK(json_integer_value(json_object_get(optionsState.get(), "volume")) == 37);
+        AURORE_CHECK(json_is_true(json_object_get(optionsState.get(), "muted")));
+        send(R"({"action":"mute","muted":false,"receipt":"unmute-output"})");
+        complete("unmute-output");
+
+        send(R"({"action":"playlist_append","id":"saved-playlist-0","ids":["song-12","song-13"],"receipt":"playlist-add-selected"})");
+        complete("playlist-add-selected");
+        send(R"({"action":"playlist_rename","id":"saved-playlist-0","name":"Evening set & extras","receipt":"playlist-rename"})");
+        complete("playlist-rename");
+        send(R"({"action":"playlist_reorder","id":"saved-playlist-0","position":81,"destination":80,"sourceId":"song-13","targetId":"song-12","receipt":"playlist-swap"})");
+        complete("playlist-swap");
+        send(R"({"action":"open","kind":"playlist","id":"saved-playlist-0","receipt":"check-edited-playlist"})");
+        complete("check-edited-playlist");
+        const auto edited = request("/api/result/check-edited-playlist");
+        const auto editedName = json_string_value(json_object_get(json_object_get(edited.get(), "detail"), "title"));
+        AURORE_CHECK(editedName && std::string_view(editedName) == "Evening set & extras");
+        const auto editedTracks = json_object_get(edited.get(), "songs");
+        AURORE_CHECK(json_array_size(editedTracks) == 82);
+        AURORE_CHECK(trackId(editedTracks, 80) == "song-13");
+        AURORE_CHECK(trackId(editedTracks, 81) == "song-12");
+
+        const auto beforeRadio = request("/api/state");
+        const auto radio = jsonOwner(json_pack("{s:s,s:s,s:I,s:s}", "action", "song_radio", "id", "song-0",
+            "revision", json_integer_value(json_object_get(json_object_get(beforeRadio.get(), "queue"), "revision")),
+            "receipt", "start-radio"));
+        const std::unique_ptr<char, decltype(&std::free)> radioBody(json_dumps(radio.get(), JSON_COMPACT), std::free);
+        send(radioBody.get());
+        complete("start-radio");
+        const auto radioQueue = queueState(3, 0, "song-0");
+        if (radioQueue) {
+            const auto tracks = tracksForQueue(radioQueue);
+            AURORE_CHECK(trackId(tracks.get(), 1) == "song-3" && trackId(tracks.get(), 2) == "song-6");
+        }
+
+        send(R"({"action":"guest_enable","receipt":"guest-activate"})");
+        complete("guest-activate");
+        const auto invite = request("/api/guest");
+        const auto guestUrl = json_string_value(json_object_get(invite.get(), "url"));
+        std::smatch guestCode;
+        const auto guestLink = std::string(guestUrl ? guestUrl : "");
+        const bool invited = std::regex_search(guestLink, guestCode, std::regex(R"(#guest=([0-9a-f]{32})$)"));
+        AURORE_CHECK(invited);
+        if (invited) {
+            const auto owner = token;
+            token = guestCode[1];
+            const auto denied = request("/api/command", R"({"action":"stop"})");
+            AURORE_CHECK(json_is_true(json_object_get(denied.get(), "error")));
+            send(R"({"action":"enqueue","id":"song-11","receipt":"guest-add"})");
+            complete("guest-add");
+            const auto withGuest = queueState(4, 0, "song-0");
+            if (withGuest) {
+                const auto tracks = tracksForQueue(withGuest);
+                AURORE_CHECK(trackId(tracks.get(), 3) == "song-11");
+            }
+            token = owner;
+            send(R"({"action":"guest_disable","receipt":"guest-close"})");
+            complete("guest-close");
+            token = guestCode[1];
+            const auto revoked = request("/api/state");
+            AURORE_CHECK(json_is_true(json_object_get(revoked.get(), "error")));
+            token = owner;
         }
     }
     app->shutdown();

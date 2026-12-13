@@ -21,6 +21,16 @@ class Server(http.server.BaseHTTPRequestHandler):
         pass  # Do not print authenticated request URLs.
 
     def do_GET(self):
+        self.serve()
+
+    def do_POST(self):
+        if self.headers.get_content_type() != "application/x-www-form-urlencoded":
+            self.send_error(415)
+            return
+        form = urllib.parse.parse_qs(self.rfile.read(int(self.headers["Content-Length"])).decode())
+        self.serve(form)
+
+    def serve(self, form=None):
         url = urllib.parse.urlsplit(self.path)
         query = urllib.parse.parse_qs(url.query)
         expected = hashlib.md5(b"s3cret" + query.get("s", [""])[0].encode()).hexdigest()
@@ -67,6 +77,10 @@ class Server(http.server.BaseHTTPRequestHandler):
                 self.send_error(400)
                 return
             body["subsonic-response"]["playlist"] = {"name": "Evening mix", "entry": [{"id": "first", "title": "First", "suffix": "flac", "bitRate": 900}, {"id": "second", "title": "Second", "duration": 180}]}
+        elif endpoint == "updatePlaylist":
+            if form != {"playlistId": ["playlist /&"], "name": ["Tarde + música"], "songIdToAdd": ["second /&", "first", "first"]}:
+                self.send_error(400)
+                return
         elif endpoint == "getRandomSongs":
             if query.get("s") == ["partial-salt"]:
                 self.send_error(503)

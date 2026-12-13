@@ -22,6 +22,10 @@
     <div id="remote" hidden>
       <section id="home-panel" aria-labelledby="home-heading">
         <h1 id="home-heading">Home</h1>
+        <button id="resume-listening" type="button" class="session-card resume-card" hidden>
+          <span id="resume-label" class="kicker">Resume listening</span>
+          <strong id="resume-track"></strong><small id="resume-position"></small>
+        </button>
         <button id="home-session" type="button" class="session-card">
           <span id="home-playing">Playing on Switch</span>
           <strong id="home-track"></strong><span id="home-artist"></span>
@@ -39,6 +43,7 @@
           <button id="find" class="primary">Search</button>
         </form>
         <div id="search-filters" class="chips" aria-label="Filter search results"></div>
+        <button id="search-select" type="button" class="quiet selection-toggle" hidden>Select tracks</button>
         <p id="search-status" role="status"></p>
         <div id="search-results"></div>
         <div id="recent-searches"></div>
@@ -46,7 +51,10 @@
       <section id="library-panel" aria-labelledby="library-heading" hidden>
         <h1 id="library-heading">Library</h1>
         <div id="library-filters" class="chips" aria-label="Library sections"></div>
-        <button id="shuffle" type="button" class="primary">Shuffle favorites</button>
+        <div class="actions library-actions">
+          <button id="shuffle" type="button" class="primary">Shuffle favorites</button>
+          <button id="library-select" type="button" class="quiet selection-toggle" hidden>Select tracks</button>
+        </div>
         <p id="library-status" role="status"></p>
         <ul id="library-results" class="tracks"></ul>
         <button id="library-more" type="button" hidden>Load more</button>
@@ -61,12 +69,21 @@
           <button id="detail-play" type="button" class="primary">Play</button>
           <button id="detail-shuffle" type="button">Shuffle</button>
           <button id="detail-queue" type="button">Queue</button>
+          <button id="playlist-edit" type="button" hidden>Edit playlist</button>
         </div>
+        <button id="detail-select" type="button" class="quiet selection-toggle" hidden>Select tracks</button>
         <ul id="detail-tracks" class="tracks"></ul>
       </section>
     </div>
   </main>
   <footer id="dock" hidden>
+    <div id="selection-bar" hidden>
+      <span id="selection-count" aria-live="polite"></span>
+      <button id="selection-next" type="button">Play next</button>
+      <button id="selection-queue" type="button" class="primary">Add to queue</button>
+      <button id="selection-playlist" type="button">Add to playlist</button>
+      <button id="selection-close" type="button" class="icon" aria-label="Cancel selection">×</button>
+    </div>
     <div id="feedback" hidden>
       <span id="message" role="status" aria-live="polite"></span>
       <button id="feedback-queue" type="button" hidden>View queue</button>
@@ -80,6 +97,7 @@
       </button>
       <button id="mini-toggle" type="button" class="icon transport-toggle" aria-label="Play">▶</button>
       <button id="mini-next" type="button" class="icon" aria-label="Next">⏭</button>
+      <button id="mini-volume" type="button" class="icon" aria-label="Switch volume" hidden>◖))</button>
       <button id="queue-toggle" type="button" class="queue-shortcut" aria-label="Up Next"><span aria-hidden="true">☰</span><span id="queue-count"></span></button>
       <div id="mini-progress"></div>
     </div>
@@ -99,6 +117,7 @@
   <ol id="queue-tracks" class="tracks"></ol>
   <details id="queue-played" hidden><summary id="played-title">Played</summary><ol id="played-tracks" class="tracks"></ol></details>
   <div id="queue-actions" class="actions" hidden>
+    <button id="queue-shuffle" type="button" hidden>Shuffle upcoming</button>
     <button id="queue-clear" type="button">Clear upcoming</button>
     <button id="queue-save" type="button">Save as playlist</button>
     <button id="queue-undo" type="button" hidden>Undo</button>
@@ -126,7 +145,33 @@
     <div class="actions player-actions">
       <button id="open-lyrics" type="button">Lyrics</button><button id="player-queue" type="button">Up Next</button><button id="player-more" type="button" aria-label="More playback actions">⋯</button>
     </div>
+    <div class="actions player-actions" id="player-options" hidden>
+      <button id="repeat-mode" type="button" hidden>Repeat off</button>
+      <button id="sleep-timer" type="button" hidden>Sleep timer</button>
+      <button id="mute-volume" type="button" aria-pressed="false" hidden>Mute</button>
+    </div>
   </div>
+</dialog>
+<dialog id="volume-panel" class="sheet" aria-labelledby="volume-heading">
+  <header class="sheet-heading"><h2 id="volume-heading">Switch volume</h2><button id="volume-close" type="button" class="icon" aria-label="Close volume">×</button></header>
+  <div class="volume-controls">
+    <input id="volume-slider" type="range" min="0" max="100" value="100" aria-labelledby="volume-heading">
+    <output id="volume-value" for="volume-slider">100%</output>
+  </div>
+  <p id="volume-feedback" role="status"></p>
+</dialog>
+<dialog id="guest-panel" class="sheet" aria-labelledby="guest-heading">
+  <header class="sheet-heading"><h2 id="guest-heading">Guest DJ mode</h2><button id="guest-close" type="button" class="icon" aria-label="Close guest controls">×</button></header>
+  <p id="guest-help" class="muted">Guests can add songs to the end of the queue. Only the host can control playback.</p>
+  <img id="guest-qr" alt="Guest invitation QR code" width="220" height="220" hidden>
+  <a id="guest-link" target="_blank" rel="noopener" hidden>Open guest invitation</a>
+  <p id="guest-feedback" role="status"></p>
+  <div class="actions"><button id="guest-toggle" type="button" class="primary">Enable guest access</button></div>
+</dialog>
+<dialog id="playlist-picker" class="sheet menu" aria-labelledby="playlist-picker-heading">
+  <header class="sheet-heading"><h2 id="playlist-picker-heading">Add to playlist</h2><button id="playlist-picker-close" type="button" class="icon" aria-label="Close playlists">×</button></header>
+  <p id="playlist-picker-status" role="status"></p>
+  <div id="playlist-choices"></div>
 </dialog>
 <dialog id="lyrics-panel" class="sheet" aria-labelledby="lyrics-title">
   <header class="sheet-heading"><div><h2 id="lyrics-title">Lyrics</h2><p id="lyrics-track" class="muted"></p></div><button id="lyrics-close" type="button" class="icon" aria-label="Close lyrics">×</button></header>

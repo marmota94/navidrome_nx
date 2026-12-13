@@ -21,6 +21,7 @@ const flush = () => new Promise(resolve => setImmediate(resolve));
 function remote({language = 'en-US', hash = '', savedCode = oldCode, wide = false} = {}) {
     const elements = new Map();
     const stored = new Map(savedCode ? [[pairingKey, savedCode]] : []);
+    const guestStored = new Map();
     const requests = [];
     let poll;
     let activeElement;
@@ -95,7 +96,17 @@ function remote({language = 'en-US', hash = '', savedCode = oldCode, wide = fals
     const document = Object.assign(element(), {
         documentElement: {},
         getElementById: id => elements.get(id),
-        querySelectorAll: () => [...elements.values()],
+        querySelectorAll(selector) {
+            const nodes = [...elements.values()];
+            if (selector === '[id]') return nodes;
+            if (selector === '[data-selectable]') {
+                function rows(node) {
+                    return [...(node.getAttribute('data-selectable') === null ? [] : [node]), ...node.children.flatMap(rows)];
+                }
+                return nodes.flatMap(rows);
+            }
+            return [];
+        },
         querySelector: () => [...elements.values()].find(node => node.tag === 'dialog' && node.open),
         elementFromPoint: () => elementUnderPointer,
         createElement: element
@@ -109,6 +120,7 @@ function remote({language = 'en-US', hash = '', savedCode = oldCode, wide = fals
     const replacedPaths = [];
     vm.runInNewContext(script, {
         AbortController,
+        URL,
         window,
         document,
         localStorage: {
@@ -116,8 +128,13 @@ function remote({language = 'en-US', hash = '', savedCode = oldCode, wide = fals
             setItem: (key, value) => stored.set(key, value),
             removeItem: key => stored.delete(key)
         },
+        sessionStorage: {
+            getItem: key => guestStored.get(key),
+            setItem: (key, value) => guestStored.set(key, value),
+            removeItem: key => guestStored.delete(key)
+        },
         navigator: {language},
-        location: {hash, pathname:'/'},
+        location: {hash, pathname:'/', origin:'http://switch.local', href:'http://switch.local/'},
         history: {replaceState: (_, __, pathname) => replacedPaths.push(pathname)},
         setInterval: callback => { poll = callback; },
         setTimeout() {},
@@ -128,7 +145,7 @@ function remote({language = 'en-US', hash = '', savedCode = oldCode, wide = fals
             options,
             body: options.body && JSON.parse(options.body),
             fail: reject,
-            respond: (state, status = 200) => resolve({status, ok: status < 300, json: () => state})
+            respond: (state, status = 200) => resolve({status, ok: status < 300, json: () => state, blob: () => state})
         }))
     });
     const get = id => elements.get(id);
@@ -154,7 +171,7 @@ function remote({language = 'en-US', hash = '', savedCode = oldCode, wide = fals
         await respond('/api/state', {home, ...state, receipts:{[receipt]:''}});
         if (result) await respond('/api/result/' + receipt, result);
     }
-    return {get, take, respond, state, acknowledge, requests, poll: () => poll(), stored, window, document, replacedPaths,
+    return {get, take, respond, state, acknowledge, requests, poll: () => poll(), stored, guestStored, window, document, replacedPaths,
         pointerOver: value => { elementUnderPointer = value; }};
 }
 
@@ -513,4 +530,133 @@ test('Desktop Up Next leaves the library interactive and saves a named playlist'
     assert.equal(app.get('queue-panel').hidden, false);
     assert.equal(app.get('search-panel').hidden, false);
     assert.equal(app.get('message').textContent, 'Playlist saved');
+});
+
+test('Selection queues songs in selection order with a single Play Next command', async () => {
+    const app = remote();
+    await app.state({});
+    await search(app, {songs:[track, second]});
+    const [first, next] = app.get('search-results').children[0].children[1].children;
+    app.get('search-select').emit('click');
+    first.children[1].children[0].emit('click');
+    next.children[1].children[0].emit('click');
+    assert.equal(first.children[1].children[0].getAttribute('aria-pressed'), 'true');
+    assert.match(app.get('selection-count').textContent, /2$/);
+    app.get('selection-next').emit('click');
+    await app.acknowledge('enqueue_batch', {ids:[track.id, second.id], mode:'next'}, {});
+    assert.equal(app.get('selection-bar').hidden, true);
+});
+
+test('Selected songs can be appended to a chosen Navidrome playlist', async () => {
+    const app = remote();
+    const playlist = {kind:'playlist', id:'list-1', title:'For the road'};
+    await app.state({});
+    await search(app);
+    app.get('search-select').emit('click');
+    searchRow(app).children[1].children[0].emit('click');
+    app.get('selection-playlist').emit('click');
+    await app.acknowledge('library', {kind:'playlist', position:0}, {}, {collections:[playlist]});
+    const choice = app.get('playlist-choices').children[0];
+    assert.equal(choice.textContent, playlist.title);
+    choice.emit('click');
+    await app.acknowledge('playlist_append', {id:playlist.id, ids:[track.id]}, {});
+    assert.equal(app.get('selection-bar').hidden, true);
+});
+
+test('Player sends recovery, sleep, repeat, volume and mute settings to Switch', async () => {
+    const app = remote();
+    const active = {current:track, repeat:'off', sleep:{mode:'off'}, volume:80, muted:false};
+    await app.state({...active, resume:{title:track.title, artist:track.artist, elapsed:75000, count:2}});
+    assert.equal(app.get('resume-listening').hidden, false);
+    assert.match(app.get('resume-position').textContent, /1:15/);
+    app.get('resume-listening').emit('click');
+    await app.acknowledge('resume_listening', {}, active);
+    assert.equal(app.get('resume-listening').hidden, true);
+    app.get('mini-volume').emit('click');
+    app.get('volume-slider').value = '42';
+    app.get('volume-slider').emit('input');
+    app.get('volume-slider').emit('change');
+    active.volume = 42;
+    await app.acknowledge('volume', {percent:42}, active);
+    assert.equal(app.get('volume-value').textContent, '42%');
+    app.get('volume-close').emit('click');
+    app.get('open-player').emit('click');
+    app.get('mute-volume').emit('click');
+    active.muted = true;
+    await app.acknowledge('mute', {muted:true}, active);
+    assert.equal(app.get('mute-volume').textContent, 'Unmute');
+    app.get('repeat-mode').emit('click');
+    menuAction(app, 'Repeat queue');
+    active.repeat = 'queue';
+    await app.acknowledge('repeat', {mode:'queue'}, active);
+    assert.equal(app.get('repeat-mode').textContent, 'Repeat queue');
+    app.get('sleep-timer').emit('click');
+    menuAction(app, '15 minutes');
+    active.sleep = {mode:'minutes', remaining:900};
+    await app.acknowledge('sleep_timer', {mode:'minutes', minutes:15}, active);
+    assert.match(app.get('sleep-timer').textContent, /15:00/);
+});
+
+test('Similar-track radio asks before replacing a manual queue', async () => {
+    const app = remote();
+    await app.state({});
+    await search(app);
+    await app.state({queue:{manual:true, revision:2}});
+    searchRow(app).children[1].children[1].emit('click');
+    menuAction(app, 'Play similar tracks');
+    assert.equal(app.get('confirm').open, true);
+    assert.equal(app.requests.length, 0);
+    app.get('confirm-form').emit('submit');
+    await app.acknowledge('song_radio', {id:track.id, revision:2}, {});
+});
+
+test('Guest invitations use tab storage, hide host actions, and append tracks', async () => {
+    const app = remote({hash:'#guest=' + newCode});
+    assert.equal(app.requests[0].options.headers.Authorization, 'Bearer ' + newCode);
+    await app.state({current:track, volume:80, repeat:'queue'});
+    assert.deepEqual(app.replacedPaths, ['/']);
+    assert.equal(app.stored.get(pairingKey), oldCode);
+    assert.equal(app.guestStored.get('nx-remote-guest'), newCode);
+    assert.equal(app.get('mini-toggle').hidden, true);
+    assert.equal(app.get('mini-volume').hidden, true);
+    await search(app);
+    const [play, more] = searchRow(app).children[1].children;
+    more.emit('click');
+    assert.deepEqual(app.get('menu-actions').children.map(node => node.textContent), ['Add to queue']);
+    app.get('menu-close').emit('click');
+    play.emit('click');
+    await app.acknowledge('enqueue', {id:track.id}, {});
+    app.poll();
+    await app.respond('/api/state', {}, 401);
+    assert.equal(app.guestStored.has('nx-remote-guest'), false);
+    assert.equal(app.stored.get(pairingKey), oldCode);
+    assert.equal(app.get('pair-status').textContent, 'Guest access ended.');
+});
+
+test('An open Guest DJ panel replaces a stale invitation when its revision changes', async () => {
+    const app = remote();
+    await app.state({guestEnabled:true, guestRevision:1});
+    app.get('device').emit('click');
+    menuAction(app, 'Guest DJ mode');
+    await app.respond('/api/guest', {url:'http://switch.local/#guest=' + oldCode, qr:'/api/guest-qr/1'});
+    const stale = app.take('/api/guest-qr/1');
+    assert.equal(app.get('guest-link').hidden, false);
+    await app.state({guestEnabled:true, guestRevision:3});
+    assert.equal(app.get('guest-link').hidden, true);
+    await app.respond('/api/guest', {url:'http://switch.local/#guest=' + newCode, qr:'/api/guest-qr/3'});
+    await app.respond('/api/guest-qr/3', new Blob(['current']));
+    stale.respond(new Blob(['stale']));
+    await flush();
+    assert.equal(app.get('guest-link').href, 'http://switch.local/#guest=' + newCode);
+    assert.equal(app.get('guest-qr').dataset.path, '/api/guest-qr/3');
+    assert.equal(app.get('guest-qr').hidden, false);
+});
+
+test('Repeat Queue makes Next available on the last track', async () => {
+    const app = remote();
+    const queue = {count:2, position:1};
+    await app.state({current:track, queue, repeat:'off'});
+    assert.equal(app.get('mini-next').disabled, true);
+    await app.state({current:track, queue, repeat:'queue'});
+    assert.equal(app.get('mini-next').disabled, false);
 });
