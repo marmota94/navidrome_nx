@@ -201,8 +201,13 @@ test('An old unauthorized response leaves a new pairing connected', async () => 
     const pending = app.poll();
     const oldRequest = app.take('/api/state');
     disconnect(app);
-    app.get('code').value = newCode;
+    app.get('code').value = '004281';
     app.get('pair').emit('submit');
+    const pairing = app.take('/api/pair');
+    assert.deepEqual(pairing.body, {code:'004281'});
+    assert.equal(pairing.options.headers.Authorization, undefined);
+    pairing.respond({token:newCode});
+    await flush();
     assert.equal(app.requests[0].options.headers.Authorization, 'Bearer ' + newCode);
     await app.state({current:second});
     oldRequest.respond({}, 401);
@@ -212,6 +217,24 @@ test('An old unauthorized response leaves a new pairing connected', async () => 
     assert.equal(app.get('pair').hidden, true);
 });
 
+test('Manual pairing rejects invalid codes and shows failed attempts', async () => {
+    const app = remote({savedCode:''});
+    app.get('code').value = '12345';
+    app.get('pair').emit('submit');
+    assert.equal(app.requests.length, 0);
+    assert.equal(app.get('pair-status').textContent, 'Invalid pairing code.');
+
+    app.get('code').value = '004280';
+    app.get('pair').emit('submit');
+    assert.equal(app.get('connect').disabled, true);
+    await app.respond('/api/pair', {}, 401);
+    assert.equal(app.get('pair-status').textContent, 'Invalid pairing code.');
+    assert.equal(app.get('connect').disabled, false);
+
+    app.get('pair').emit('submit');
+    await app.respond('/api/pair', {}, 429);
+    assert.match(app.get('pair-status').textContent, /Too many attempts/);
+});
 test('Pairing links clear their token from the URL and localize the connection', async () => {
     const app = remote({language:'es-CL', hash:'#' + newCode, savedCode:''});
     assert.deepEqual(app.replacedPaths, ['/']);

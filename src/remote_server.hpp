@@ -33,7 +33,9 @@ class RemoteServer {
     std::mutex mutex;
     std::deque<RemoteCommand> commands;
     std::string state = "{\"busy\":true}";
-    std::string token, host, assets;
+    std::string code, token, host, assets;
+    unsigned failedPairings = 0;
+    std::chrono::steady_clock::time_point pairAfter{};
     std::shared_ptr<const RemoteFavoritePages> favorites;
     std::shared_ptr<const RemoteDocument> lyrics, queue, playerArt, collectionArt;
     std::deque<std::shared_ptr<const RemoteDocument>> results;
@@ -54,6 +56,26 @@ class RemoteServer {
             if (count <= 0) break;
             sent += static_cast<size_t>(count);
         }
+    }
+    void pair(int client, const RemoteRequest& request) {
+        if (request.method != "POST") throw HttpError{405};
+        if (!remoteSameOrigin(request, host)) throw HttpError{403};
+        const auto type = request.headers.find("content-type");
+        if (type == request.headers.end() || type->second.substr(0, type->second.find(';')) != "application/json")
+            throw HttpError{415};
+        const auto entered = parseRemotePairingCode(request.body);
+        const auto now = std::chrono::steady_clock::now();
+        if (now < pairAfter) throw HttpError{429};
+        if (!remoteCredentialsEqual(entered, code)) {
+            if (++failedPairings == 5) {
+                failedPairings = 0;
+                pairAfter = now + std::chrono::seconds(30);
+                throw HttpError{429};
+            }
+            throw HttpError{401};
+        }
+        failedPairings = 0;
+        respond(client, 200, "application/json", "{\"token\":\"" + token + "\"}");
     }
     void handle(int client) {
         timeval timeout{1, 0};
@@ -76,7 +98,9 @@ class RemoteServer {
             const bool queueRequest = request.path.rfind("/api/queue/", 0) == 0;
             const bool resultRequest = request.path.rfind("/api/result/", 0) == 0;
             const bool artRequest = request.path.rfind("/api/art/", 0) == 0;
-            if (request.path == "/api/state" || request.path == "/api/command" || favoritesRequest || lyricsRequest || queueRequest || artRequest || resultRequest) {
+            if (request.path == "/api/pair") {
+                pair(client, request);
+            } else if (request.path == "/api/state" || request.path == "/api/command" || favoritesRequest || lyricsRequest || queueRequest || artRequest || resultRequest) {
                 if (!remoteAuthorized(request, token, host)) throw HttpError{401};
                 if (request.path == "/api/state" && request.method == "GET") {
                     std::string snapshot;
@@ -126,10 +150,11 @@ class RemoteServer {
     }
 public:
     ~RemoteServer() { stop(); }
-    void start(std::string code, std::string address, std::string assetDirectory, unsigned short port = 8080) {
+    void start(std::string pairingCode, std::string sessionToken, std::string address, std::string assetDirectory, unsigned short port = 8080) {
         stop();
         in_addr parsed;
-        if (code.size() != 32 || inet_pton(AF_INET, address.c_str(), &parsed) != 1 || parsed.s_addr == INADDR_ANY)
+        if (!remotePairingCodeValid(pairingCode) || sessionToken.size() != 32
+            || sessionToken.find_first_not_of("0123456789abcdef") != std::string::npos || inet_pton(AF_INET, address.c_str(), &parsed) != 1 || parsed.s_addr == INADDR_ANY)
             throw std::runtime_error("remote_network");
         listener = socket(AF_INET, SOCK_STREAM, 0);
         if (listener < 0) throw std::runtime_error("remote_start_error");
@@ -140,7 +165,11 @@ public:
         }
         socklen_t length = sizeof(endpoint); getsockname(listener, reinterpret_cast<sockaddr*>(&endpoint), &length);
         listenPort = ntohs(endpoint.sin_port); host = address + ":" + std::to_string(listenPort);
-        token = std::move(code); assets = std::move(assetDirectory);
+        code = std::move(pairingCode);
+        token = std::move(sessionToken);
+        assets = std::move(assetDirectory);
+        failedPairings = 0;
+        pairAfter = {};
         { std::lock_guard<std::mutex> lock(mutex); commands.clear(); state = "{\"busy\":true}"; }
         active = true;
         try {
@@ -165,7 +194,8 @@ public:
     bool running() const { return active; }
     unsigned short port() const { return listenPort; }
     std::string url() const { return "http://" + host; }
-    std::string pairingCode() const { return token; }
+    const std::string& pairingCode() const { return code; }
+    const std::string& pairingToken() const { return token; }
     void publish(std::string snapshot, std::shared_ptr<const RemoteFavoritePages> pages = {},
         std::shared_ptr<const RemoteDocument> lyricsDocument = {}, std::shared_ptr<const RemoteDocument> queueDocument = {},
         std::shared_ptr<const RemoteDocument> playerArtwork = {}, std::shared_ptr<const RemoteDocument> collectionArtwork = {},

@@ -191,14 +191,15 @@ AURORE_TEST(all_app_screens) {
 
     std::smatch remoteUrl, pairingCode;
     const bool paired = std::regex_search(pairing, remoteUrl, std::regex(R"(http://127\.0\.0\.1:[0-9]+)")) &&
-        std::regex_search(pairing, pairingCode, std::regex("[0-9a-f]{32}"));
+        std::regex_search(pairing, pairingCode, std::regex(R"(\b[0-9]{6}\b)"));
     AURORE_CHECK(paired);
     if (paired) {
+        std::string token;
         auto request = [&](const std::string& path, const char* payload = nullptr) {
             std::unique_ptr<CURL, decltype(&curl_easy_cleanup)> curl(curl_easy_init(), curl_easy_cleanup);
             const auto url = remoteUrl.str() + path;
-            const auto auth = "Authorization: Bearer " + pairingCode.str();
-            auto list = curl_slist_append(nullptr, auth.c_str());
+            const auto auth = "Authorization: Bearer " + token;
+            auto list = token.empty() ? nullptr : curl_slist_append(nullptr, auth.c_str());
             if (payload) list = curl_slist_append(list, "Content-Type: application/json");
             std::unique_ptr<curl_slist, decltype(&curl_slist_free_all)> headers(list, curl_slist_free_all);
             curl_easy_setopt(curl.get(), CURLOPT_URL, url.c_str());
@@ -214,6 +215,13 @@ AURORE_TEST(all_app_screens) {
             AURORE_CHECK(curl_easy_perform(curl.get()) == CURLE_OK);
             return jsonOwner(json_loadb(body.data(), body.size(), 0, nullptr));
         };
+        const auto credentials = jsonOwner(json_pack("{s:s}", "code", pairingCode.str().c_str()));
+        std::unique_ptr<char, decltype(&std::free)> payload(json_dumps(credentials.get(), JSON_COMPACT), std::free);
+        const auto pairingResponse = request("/api/pair", payload.get());
+        const auto issued = json_string_value(json_object_get(pairingResponse.get(), "token"));
+        AURORE_CHECK(issued && std::string_view(issued).size() == 32);
+        if (!issued) { app->shutdown(); return; }
+        token = issued;
         auto send = [&](const char* payload) {
             const auto result = request("/api/command", payload);
             AURORE_CHECK(json_is_true(json_object_get(result.get(), "accepted")));

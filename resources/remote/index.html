@@ -13,9 +13,9 @@
   <main>
     <form id="pair">
       <h1 id="pair-heading">Connect to Switch</h1>
-      <p id="pair-help">Open Settings → Remote on your Switch, then scan the QR code or enter its pairing code.</p>
-      <label id="pair-label" for="code">Pairing code</label>
-      <input id="code" autocomplete="off" autocapitalize="none" spellcheck="false" maxlength="32" required>
+      <p id="pair-help">Open Settings → Remote on your Switch, then scan the QR code or enter its 6-digit code.</p>
+      <label id="pair-label" for="code">6-digit pairing code</label>
+      <input id="code" autocomplete="off" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" required>
       <button class="primary" id="connect">Connect</button>
       <p id="pair-status" role="status"></p>
     </form>

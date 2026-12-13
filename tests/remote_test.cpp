@@ -59,8 +59,10 @@ int main() {
     rejected(400, [&] { parseRemoteCommand(R"({"action":"play","id":"a\u0000b"})"); });
     rejected(400, [&] { parseRemoteCommand(R"({"action":"next","action":"stop"})"); });
     RemoteServer server;
-    const std::string code = "0123456789abcdef0123456789abcdef";
-    server.start(code, "127.0.0.1", "resources/remote", 0);
+    const std::string code = "004281";
+    const std::string token = "0123456789abcdef0123456789abcdef";
+    server.start(code, token, "127.0.0.1", "resources/remote", 0);
+    assert(server.pairingCode() == code && server.pairingToken() == token);
     const auto host = "127.0.0.1:" + std::to_string(server.port());
     server.publish(R"({"busy":false,"current":{"title":"Test track"}})");
     auto get = [&](const std::string& path, const std::string& auth = "", const std::string& extra = "") {
@@ -69,7 +71,23 @@ int main() {
     assert(get("/").find("200 Response") != std::string::npos);
     assert(get("/../config.json").find("404 Response") != std::string::npos);
     assert(get("/api/state").find("401 Response") != std::string::npos);
-    const auto auth = "Authorization: Bearer " + code + "\r\n";
+    auto pair = [&](const std::string& payload, const std::string& headers = "") {
+        return sendRequest(server.port(), "POST /api/pair HTTP/1.1\r\nHost: " + host
+            + "\r\nContent-Type: application/json\r\nContent-Length: " + std::to_string(payload.size()) + "\r\n"
+            + headers + "\r\n" + payload);
+    };
+    assert(get("/api/pair").find("405 Response") != std::string::npos);
+    assert(pair(R"({"code":4281})").find("400 Response") != std::string::npos);
+    assert(pair(R"({"code":"4281"})").find("400 Response") != std::string::npos);
+    assert(pair(R"({"code":"004281"})", "Origin: http://evil.example\r\n").find("403 Response") != std::string::npos);
+    const auto paired = pair(R"({"code":"004281"})", "Origin: http://" + host + "\r\n");
+    assert(paired.find("200 Response") != std::string::npos && paired.find(token) != std::string::npos);
+    assert(get("/api/state", "Authorization: Bearer " + code + "\r\n").find("401 Response") != std::string::npos);
+    for (int tries = 0; tries < 4; ++tries)
+        assert(pair(R"({"code":"004280"})").find("401 Response") != std::string::npos);
+    assert(pair(R"({"code":"004280"})").find("429 Response") != std::string::npos);
+    assert(pair(R"({"code":"004281"})").find("429 Response") != std::string::npos);
+    const auto auth = "Authorization: Bearer " + token + "\r\n";
     const auto state = get("/api/state", auth);
     assert(state.find("Test track") != std::string::npos && state.find("Content-Security-Policy") != std::string::npos);
     assert(get("/api/state", auth, "Origin: http://evil.example\r\n").find("401 Response") != std::string::npos);

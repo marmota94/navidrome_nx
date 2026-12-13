@@ -85,6 +85,15 @@ static std::string salt() {
     return text;
 }
 
+static std::string makeRemotePairingCode() {
+    // Discard the incomplete range so every six-digit code is equally likely.
+    constexpr uint32_t options = 1000000;
+    constexpr uint32_t limit = UINT32_MAX / options * options;
+    uint32_t value;
+    do { fillRandomBytes(&value, sizeof(value)); } while (value >= limit);
+    return std::to_string(options + value % options).substr(1);
+}
+
 class App : public aurore::Activity {
     AppUpdater updater;
     std::unique_ptr<Api> api;
@@ -1072,9 +1081,9 @@ class App : public aurore::Activity {
             if (R_FAILED(result)) throw std::runtime_error("remote_network");
             in_addr ip{}; ip.s_addr = address; char text[16]{};
             if (!inet_ntop(AF_INET, &ip, text, sizeof(text))) throw std::runtime_error("remote_network");
-            remote.start(salt(), text, AURORE_ASSET("remote"));
+            remote.start(makeRemotePairingCode(), salt(), text, AURORE_ASSET("remote"));
 #else
-            remote.start(salt(), "127.0.0.1", AURORE_ASSET("remote"));
+            remote.start(makeRemotePairingCode(), salt(), "127.0.0.1", AURORE_ASSET("remote"));
 #endif
  remoteError.clear();
         } catch (const std::exception& error) { remoteError = error.what(); }
@@ -1087,7 +1096,7 @@ class App : public aurore::Activity {
     }
     void openSettings() {
         if (settingsScreen) return;
-        settingsScreen = new SettingsScreen([this] { equalizer.setGains(preferences.equalizer); applyRemote(); needsRerender = true; }, [this] { return remoteInfo(); }, [this] { return remote.running() ? pairingUrl(remote.url(), remote.pairingCode()) : std::string(); },
+        settingsScreen = new SettingsScreen([this] { equalizer.setGains(preferences.equalizer); applyRemote(); needsRerender = true; }, [this] { return remoteInfo(); }, [this] { return remote.running() ? pairingUrl(remote.url(), remote.pairingToken()) : std::string(); },
             [this] { settingsScreen = nullptr; preserveFocus = settingsNav; needsRerender = true; },
             [this] { removeSavedLogin(); logoutRequested = true; }, api ? api->serverUrl() : "", api ? api->userName() : "", updater, [this] { return job.valid(); });
         aurore::Application::pushActivity(settingsScreen);

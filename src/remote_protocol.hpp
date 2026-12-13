@@ -56,18 +56,36 @@ inline bool parseRemoteRequest(const std::string& wire, RemoteRequest& request) 
     request.body = wire.substr(end + 4, length);
     return true;
 }
-inline bool remoteAuthorized(const RemoteRequest& request, const std::string& token, const std::string& host) {
-    auto h = request.headers.find("host");
-    if (h == request.headers.end() || h->second != host) return false;
-    auto origin = request.headers.find("origin");
-    if (origin != request.headers.end() && origin->second != "http://" + host) return false;
-    auto auth = request.headers.find("authorization");
-    const auto expected = "Bearer " + token;
-    if (auth == request.headers.end() || auth->second.size() != expected.size()) return false;
+inline bool remoteSameOrigin(const RemoteRequest& request, const std::string& host) {
+    const auto h = request.headers.find("host");
+    const auto origin = request.headers.find("origin");
+    return h != request.headers.end() && h->second == host
+        && (origin == request.headers.end() || origin->second == "http://" + host);
+}
+inline bool remotePairingCodeValid(const std::string& code) {
+    return code.size() == 6 && code.find_first_not_of("0123456789") == std::string::npos;
+}
+inline std::string parseRemotePairingCode(const std::string& body) {
+    auto root = json_loadb(body.data(), body.size(), JSON_REJECT_DUPLICATES, nullptr);
+    const auto value = json_object_get(root, "code");
+    const auto text = json_string_value(value);
+    const std::string code = text ? std::string(text, json_string_length(value)) : "";
+    json_decref(root);
+    if (!remotePairingCodeValid(code)) throw HttpError{400};
+    return code;
+}
+inline bool remoteCredentialsEqual(const std::string& actual, const std::string& expected) {
+    if (actual.size() != expected.size()) return false;
     unsigned difference = 0;
-    for (size_t i = 0; i < expected.size(); ++i) difference |= static_cast<unsigned char>(expected[i] ^ auth->second[i]);
+    for (size_t i = 0; i < expected.size(); ++i) difference |= static_cast<unsigned char>(actual[i] ^ expected[i]);
     return difference == 0;
 }
+inline bool remoteAuthorized(const RemoteRequest& request, const std::string& token, const std::string& host) {
+    if (!remoteSameOrigin(request, host)) return false;
+    const auto auth = request.headers.find("authorization");
+    return auth != request.headers.end() && remoteCredentialsEqual(auth->second, "Bearer " + token);
+}
+
 struct RemoteCommand {
     std::string action, value, searchType = "song";
     json_int_t revision = 0, position = 0, destination = 0;

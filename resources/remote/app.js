@@ -4,11 +4,12 @@ const $ = id => document.getElementById(id);
 const spanish = /^es\b/i.test(navigator.language);
 const translations = {
  'Home':'Inicio', 'Search':'Buscar', 'Library':'Biblioteca', 'Connect to Switch':'Conectar a Switch',
- 'Open Settings → Remote on your Switch, then scan the QR code or enter its pairing code.':'Abre Ajustes → Control remoto en tu Switch y escanea el código QR o introduce el código de vinculación.',
- 'Pairing code':'Código de vinculación', 'Connect':'Conectar', 'Playing on Switch':'Reproduciendo en Switch',
+ 'Open Settings → Remote on your Switch, then scan the QR code or enter its 6-digit code.':'Abre Ajustes → Control remoto en tu Switch y escanea el código QR o introduce el código de seis dígitos.',
+ '6-digit pairing code':'Código de vinculación de seis dígitos', 'Connect':'Conectar', 'Playing on Switch':'Reproduciendo en Switch',
  'Connected to Switch':'Conectado a Switch', 'Reconnecting…':'Reconectando…', 'Pair again':'Volver a vincular',
  'Cannot connect. Check your Switch and Wi-Fi.':'No se pudo conectar. Comprueba tu Switch y la conexión Wi-Fi.',
- 'Invalid pairing code.':'Código de vinculación inválido.', 'Favorite songs':'Canciones favoritas',
+ 'Invalid pairing code.':'Código de vinculación inválido.',
+ 'Too many attempts. Try again in 30 seconds.':'Demasiados intentos. Vuelve a intentarlo en 30 segundos.', 'Favorite songs':'Canciones favoritas',
  'Play Again':'Volver a escuchar', 'Recently Added':'Añadidos recientemente', 'No albums yet.':'Aún no hay álbumes.',
  'Try again':'Reintentar', 'Search the library':'Buscar en la biblioteca', 'Songs, artists, albums':'Canciones, artistas, álbumes',
  'All':'Todo', 'Songs':'Canciones', 'Artists':'Artistas', 'Albums':'Álbumes', 'Favorites':'Favoritos',
@@ -154,7 +155,8 @@ async function request(active, path, body, image = false) {
   ? AbortSignal.any([originalSignal, AbortSignal.timeout(8000)]) : originalSignal;
  const response = await fetch(path, {
   method: body ? 'POST' : 'GET',
-  headers: {Authorization: 'Bearer ' + active.token, ...(body ? {'Content-Type':'application/json'} : {})},
+  headers: {...(active.token ? {Authorization:'Bearer ' + active.token} : {}),
+   ...(body ? {'Content-Type':'application/json'} : {})},
   body: body ? JSON.stringify(body) : undefined,
   cache: 'no-store',
   signal
@@ -162,7 +164,7 @@ async function request(active, path, body, image = false) {
  if (response.status === 401 && active === session) disconnect('Pair again');
  if (!response.ok) {
   const error = new Error(t('The command could not be sent.'));
-  error.http = true;
+  error.http = response.status;
   throw error;
  }
  return image ? response.blob() : response.json();
@@ -878,14 +880,25 @@ async function poll() {
  } finally { active.polling = false; }
 }
 
-$('pair').addEventListener('submit', event => {
+$('pair').addEventListener('submit', async event => {
  event.preventDefault();
- const value = $('code').value.trim().toLowerCase();
- if (!/^[0-9a-f]{32}$/.test(value)) { status('pair-status', 'Invalid pairing code.'); return; }
+ if ($('connect').disabled) return;
+ const code = $('code').value.trim();
+ if (!/^[0-9]{6}$/.test(code)) { status('pair-status', 'Invalid pairing code.'); return; }
  session?.controller.abort();
- session = makeSession(value);
+ session = null;
+ $('connect').disabled = true;
  status('pair-status', 'Loading…');
- poll();
+ try {
+  const {token: pairedToken} = await request({controller:new AbortController()}, '/api/pair', {code});
+  if (!/^[0-9a-f]{32}$/.test(pairedToken)) throw new Error('Invalid pairing response');
+  $('code').value = '';
+  session = makeSession(pairedToken);
+  await poll();
+ } catch (error) {
+  status('pair-status', error.http === 401 ? 'Invalid pairing code.' : error.http === 429
+   ? 'Too many attempts. Try again in 30 seconds.' : 'Cannot connect. Check your Switch and Wi-Fi.');
+ } finally { $('connect').disabled = false; }
 });
 $('search').addEventListener('submit', event => { event.preventDefault(); runSearch($('query').value.trim()); });
 $('query').addEventListener('input', () => { if (!$('query').value) runSearch(''); });

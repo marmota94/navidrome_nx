@@ -260,7 +260,7 @@ entering or leaving the lyrics player.
 1. Connect the phone and Switch to the same Wi-Fi.
 2. Enable **Settings → Remote → Web remote**.
 3. Scan the displayed QR code to open the browser remote and pair automatically,
-   or open its URL and enter the displayed code manually.
+   or open its URL and enter the displayed six-digit code.
 
 Use **Home** to revisit albums, **Search** to find songs, artists and albums,
 and **Library** to browse favorites and Navidrome playlists. Swipe right on a
