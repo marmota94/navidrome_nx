@@ -100,6 +100,8 @@ class Server(http.server.BaseHTTPRequestHandler):
         elif endpoint == 'getPlaylist':
             key = query.get('id', [''])[0]
             body['playlist'] = self.server.saved_playlists.get(key, dict(PLAYLIST_INFO, entry=PLAYLIST))
+            if key == 'partial':
+                body['playlist'] = dict(PLAYLIST_INFO, id=key, entry=PLAYLIST[:2])
         elif endpoint in ('createPlaylist', 'updatePlaylist'):
             tracks = {song['id']: song for song in PLAYLIST}
             name = query.get('name', [''])[0]
@@ -130,7 +132,12 @@ class Server(http.server.BaseHTTPRequestHandler):
             body['lyrics'] = {'value': 'Plain line one\nPlain line two'}
         raw = json.dumps({'subsonic-response': body}).encode()
         if endpoint == 'getCoverArt': raw = png(query.get('id', ['cover'])[0])
-        elif endpoint == 'stream': raw = short_wav if query.get('id') == ['song-11'] else wav
+        elif endpoint == 'stream':
+            if query.get('id') == ['song-3'] and self.server.fail_next_song:
+                self.server.fail_next_song = False
+                raw = b'{"subsonic-response":{"status":"failed","error":{"code":70}}}'
+            else:
+                raw = short_wav if query.get('id') == ['song-11'] else wav
         self.send_response(200); self.send_header('Content-Length', str(len(raw))); self.end_headers()
         try:
             if endpoint == 'stream' and query.get('id') == ['song-1'] and self.server.stall_next_song:
@@ -151,6 +158,7 @@ with http.server.ThreadingHTTPServer(('127.0.0.1', 0), Server) as server:
         for locale in ['en-US', 'es-419']:
             server.saved_playlists = {}
             server.stall_next_song = True
+            server.fail_next_song = True
             server.end_stall = threading.Event()
             subprocess.run([binary], env=dict(env, NAVIDROME_UI_LANG=locale), check=True)
     finally:

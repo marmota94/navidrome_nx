@@ -403,6 +403,17 @@ test('Album replacement confirmation keeps the revision shown when it opened', a
     await app.acknowledge('collection', {id:album.id, kind:'album', mode:'play', revision:7}, {});
 });
 
+test('Up Next can open before the first queue snapshot arrives', async () => {
+    const app = remote();
+    await app.state({busy:true});
+    app.get('queue-toggle').emit('click');
+    await flush();
+    assert.equal(app.get('queue-status').textContent, 'Nothing queued yet.');
+    await app.state({current:track, queue:{count:1, position:0, path:'/api/queue/1'}});
+    await app.respond('/api/queue/1', [track]);
+    assert.equal(app.get('queue-status').textContent, 'No upcoming tracks.');
+});
+
 test('Queue separates played tracks from upcoming tracks and supports drag and undo', async () => {
     const app = remote();
     const queue = {count:4, position:1, revision:7, path:'/api/queue/7', undo:true};
@@ -625,7 +636,8 @@ test('Guest invitations use tab storage, hide host actions, and append tracks', 
     assert.deepEqual(app.get('menu-actions').children.map(node => node.textContent), ['Add to queue']);
     app.get('menu-close').emit('click');
     play.emit('click');
-    await app.acknowledge('enqueue', {id:track.id}, {});
+    await app.acknowledge('enqueue', {id:track.id}, {queue:{revision:2, undo:true}});
+    assert.equal(app.get('feedback-undo').hidden, true);
     app.poll();
     await app.respond('/api/state', {}, 401);
     assert.equal(app.guestStored.has('nx-remote-guest'), false);

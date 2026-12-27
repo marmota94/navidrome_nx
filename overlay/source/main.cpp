@@ -143,7 +143,7 @@ class PlayerGui : public tsl::Gui {
     }
     void prefetch(std::vector<Entry> tracks, std::vector<std::string> queued) {
         if (queued.size() >= tracks.size()) {
-            status(tr("Playing", "Reproduciendo"));
+            status(tr("Ready", "Listo"));
             return;
         }
         std::set<std::string> protectedFiles(queued.begin(), queued.end());

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")/.."
-docker build --target overlay-artifact --output type=local,dest=dist/ultrahand .
+docker build --build-arg NAVIDROME_VERSION --target overlay-artifact --output type=local,dest=dist/ultrahand .
 python3 scripts/check-overlay-package.py dist/ultrahand
 python3 - <<'PY'
 from pathlib import Path

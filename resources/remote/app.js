@@ -141,7 +141,7 @@ function feedback(message, options = {}) {
  clearTimeout(feedbackTimer);
  $('feedback').hidden = !message;
  $('feedback-queue').hidden = !options.queue;
- $('feedback-undo').hidden = !options.undo;
+ $('feedback-undo').hidden = isGuest() || !options.undo;
  feedbackUndoRevision = options.undoRevision;
  status('message', message);
  status('queue-feedback', $('queue-panel').hidden ? '' : message);
@@ -827,7 +827,7 @@ async function renderQueue(info = {}, retry = false) {
  if (!active || $('queue-panel').hidden) return;
  const key = [info.path, info.position, !!info.undo].join(':');
  if (!retry && queueData?.key === key) return;
- const model = {key, path:info.path, tracks:queueData?.path === info.path ? queueData.tracks : undefined};
+ const model = {key, path:info.path, tracks:queueData && queueData.path === info.path ? queueData.tracks : undefined};
  queueData = model;
  $('queue-retry').hidden = true;
  if (!info.count || !info.path) { paintQueue(info, []); return; }

@@ -230,7 +230,7 @@ public:
     }
     void onContentAvailable() override {
         registerAction(aurore::getStr("app/back"), aurore::BUTTON_B, [this](aurore::View*) { if (pane->manual) setManual(false); else aurore::Application::popActivity(); return true; });
-        registerAction(aurore::getStr("app/pause"), aurore::BUTTON_X, [this](aurore::View*) { pause(); return true; });
+        registerAction(aurore::getStr("app/play_pause"), aurore::BUTTON_X, [this](aurore::View*) { pause(); return true; });
         registerAction(aurore::getStr("app/previous"), aurore::BUTTON_LB, [this](aurore::View*) { previous(); return true; }, true, true);
         registerAction(aurore::getStr("app/next"), aurore::BUTTON_RB, [this](aurore::View*) { next(); return true; }, true, true);
         registerAction(aurore::getStr("app/auto_follow"), aurore::BUTTON_Y, [this](aurore::View*) { toggleFollow(); return true; });

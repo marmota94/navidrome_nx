@@ -234,7 +234,6 @@ class App : public aurore::Activity {
     std::shared_ptr<StreamBuffer> stream;
     std::future<void> pauseJob;
     bool paused = false, requestedMixerPause = false;
-    bool streamFailed = false;
     // Cancelled downloads finish on their own thread; they are joined once done.
     std::vector<std::shared_ptr<StreamBuffer>> retiredStreams;
     size_t current = 0;
@@ -411,7 +410,7 @@ class App : public aurore::Activity {
         waveform.setState(!playing ? WaveformState::Stopped : paused ? WaveformState::Paused : WaveformState::Playing);
         enable(previous, !busy && !queue.empty() && current > 0);
         enable(next, !busy && !queue.empty() && (current + 1 < queue.size() || playbackOptions.repeat == RepeatMode::Queue));
-        enable(pause, playing || (!busy && streamFailed) || canResume);
+        enable(pause, playing || (!busy && !queue.empty()) || canResume);
         enable(stopButton, playing && !busy);
         enable(lyricsButton, !queue.empty() && !busy);
         enable(lyricsNav, !queue.empty() && !busy);
@@ -462,8 +461,8 @@ class App : public aurore::Activity {
     }
     void togglePause() {
         if (!music) {
-            if (streamFailed) play(current);
-            else if (savedListening && queue.empty() && !job.valid()) resumeListening();
+            if (!queue.empty()) play(current);
+            else if (savedListening && !job.valid()) resumeListening();
             return;
         }
         paused = !paused;
@@ -960,7 +959,6 @@ class App : public aurore::Activity {
         if (music) { Mix_HaltMusic(); Mix_FreeMusic(music); music = nullptr; }
         musicFinished = false;
         paused = requestedMixerPause = false;
-        streamFailed = false;
         clock.reset();
     }
     void queueChanged() {
@@ -1250,7 +1248,7 @@ class App : public aurore::Activity {
 #else
             remote.start(makeRemotePairingCode(), salt(), "127.0.0.1", AURORE_ASSET("remote"));
 #endif
- remoteError.clear();
+            remoteError.clear();
         } catch (const std::exception& error) { remoteError = error.what(); }
     }
     std::string remoteInfo() {
@@ -1383,8 +1381,12 @@ class App : public aurore::Activity {
             if (command.action == "playlist_reorder") {
                 const auto body = Api::response(api->request("getPlaylist", {{"id", command.value}}, salt(), 8 * 1024 * 1024));
                 auto tracks = Api::entries(body.get(), "playlist", "entry");
+                // Reordering replaces the whole playlist. Never write back a partial response.
+                const auto playlist = json_object_get(body.get(), "playlist");
+                const auto count = json_integer_value(json_object_get(playlist, "songCount"));
                 const auto from = static_cast<size_t>(command.position), to = static_cast<size_t>(command.destination);
-                if (from >= tracks.size() || to >= tracks.size() || tracks[from].id != command.sourceId
+                if (field(playlist, "id") != command.value || count != static_cast<json_int_t>(tracks.size())
+                    || from >= tracks.size() || to >= tracks.size() || tracks[from].id != command.sourceId
                     || tracks[to].id != command.targetId) {
                     return [this] { remoteNotice = aurore::getStr("app/remote_playlist_changed"); };
                 }
@@ -1453,7 +1455,7 @@ class App : public aurore::Activity {
             for (const auto& track : queue) params.emplace_back("songId", track.id);
             launch([this, params = std::move(params)] {
                 api->createPlaylist(params, salt());
-                return [] {};
+                return [this] { playlistsLoaded = false; };
             }, aurore::getStr("app/playlists"));
             return;
         }
@@ -1510,8 +1512,7 @@ class App : public aurore::Activity {
         }
         remoteNotice.clear();
         if (command.action == "toggle") {
-            if (music) togglePause();
-            else if (api && current < queue.size()) play(current);
+            if (!queue.empty()) togglePause();
             return;
         }
         if (command.action == "stop") { suppressPlayback = true; stop(); refreshPlayer(); return; }
@@ -1643,15 +1644,9 @@ class App : public aurore::Activity {
             return;
         }
         if (command.action == "play_now" || command.action == "play_next" || command.action == "enqueue") {
-            for (const auto* source : {&remoteResults, &remoteFavoriteTracks, &queue, &displayEntries, &favoriteTracks}) {
-                const auto found = std::find_if(source->begin(), source->end(), [&](const Entry& entry) {
-                    return entry.kind == EntryKind::Song && entry.id == command.value;
-                });
-                if (found != source->end()) { applyRemoteSong(*found, command.action); return; }
-            }
+            if (auto track = findRemoteSong(command.value)) { applyRemoteSong(std::move(*track), command.action); return; }
             launch([this, command] {
-                auto body = Api::response(api->request("getSong", {{"id", command.value}}, salt()));
-                auto track = Api::entry(json_object_get(body.get(), "song"), EntryKind::Song);
+                auto track = fetchRemoteSong(command.value);
                 return [this, command, track = std::move(track)]() mutable { applyRemoteSong(std::move(track), command.action); };
             }, aurore::getStr("app/wait"));
             return;
@@ -1878,7 +1873,7 @@ class App : public aurore::Activity {
             json_object_set_new(root.get(), "current", track);
             const auto elapsedMs = playbackMilliseconds();
             json_object_set_new(root.get(), "elapsed", json_integer(elapsedMs));
-            json_object_set_new(root.get(), "seekable", json_boolean(music && (!stream || stream->size() >= 0)));
+            json_object_set_new(root.get(), "seekable", json_boolean(music && queue[current].duration > 0 && (!stream || stream->size() >= 0)));
             const auto clockText = playbackTime(elapsedMs / 1000) + " / " + playbackTime(queue[current].duration);
             json_object_set_new(root.get(), "time", json_string(clockText.c_str()));
             publishLyrics(root.get(), queue[current].id, elapsedMs);
@@ -2133,7 +2128,7 @@ public:
     }
     void onContentAvailable() override {
         registerAction(aurore::getStr("app/back"), aurore::BUTTON_B, [this](aurore::View*) { goBack(); return true; });
-        registerAction(aurore::getStr("app/pause"), aurore::BUTTON_X, [this](aurore::View*) { togglePause(); return true; });
+        registerAction(aurore::getStr("app/play_pause"), aurore::BUTTON_X, [this](aurore::View*) { togglePause(); return true; });
         registerAction(aurore::getStr("app/previous"), aurore::BUTTON_LB, [this](aurore::View*) { if (current > 0) play(current - 1); return true; }, true);
         registerAction(aurore::getStr("app/next"), aurore::BUTTON_RB, [this](aurore::View*) { playNextTrack(); return true; }, true);
         registerAction(aurore::getStr("app/refresh"), aurore::BUTTON_Y, [this](aurore::View*) { refreshLibrary(); return true; });
@@ -2229,7 +2224,6 @@ public:
             stoppedElapsed = 0;
             if (sleep) playbackOptions.setSleep(SleepMode::Off, 0);
             if (!failure.empty()) {
-                streamFailed = true;
                 status->setText(failure);
                 remoteNotice = failure;
                 aurore::Application::notify(failure);

@@ -110,11 +110,13 @@ Install the first updater-enabled build there manually. Install Ultrahand
 and sys-tune packages separately.
 
 For a future app release, build with the matching version and attach
-`dist/navidrome_nx.nro` to the corresponding stable tag (for example, `v1.1.1`).
+`dist/navidrome_nx.nro` to the corresponding stable tag (for example, `v1.2.0`).
 The updater verifies the asset size and the SHA-256 digest from GitHub.
 
 ```sh
-docker build --build-arg NAVIDROME_VERSION=1.1.1 --target artifact --output type=local,dest=dist .
+export NAVIDROME_VERSION=1.2.0
+docker build --build-arg NAVIDROME_VERSION --target artifact --output type=local,dest=dist .
+./scripts/build-overlay.sh  # Optional Ultrahand package with the same version
 ```
 
 ## Install and sign in
@@ -149,7 +151,7 @@ previously downloaded cache files remain on SD.
 | --- | --- |
 | A | Select the focused item |
 | B | Back / return to the parent page |
-| X | Play / pause |
+| X | Play / pause, restart a stopped track, or resume the saved queue |
 | L / R | Previous / next song; previous / next tab in Settings |
 | Y | Refresh the library or Home; toggle follow on the lyrics screen |
 | ZR | Open the lyrics player |
@@ -283,6 +285,10 @@ player has repeat, mute, and a sleep timer that runs on the Switch. The
 mini-player volume controls the app's audio. In **Up Next**, **Shuffle upcoming**
 keeps the current track in place.
 
+The app saves track metadata, queue order, and playback position per account in
+`/switch/navidrome_nx/playback-sessions/`. These files remain after logout.
+To erase saved queues for all accounts, close the app and delete this folder.
+
 Open **Guest DJ mode** from the connection menu to share a separate QR code.
 Guests can browse and add tracks to the end of the queue. Close guest access
 from the same menu to revoke the invite.
@@ -334,6 +340,7 @@ The overlay/sysmodule package is installed separately as described above.
 ```sh
 docker build -t navidrome-nx-test -f tests/Dockerfile .
 docker run --rm -v "$PWD:/app:ro" navidrome-nx-test
+node --test tests/remote_app_test.js
 ```
 
 Tests use mock servers and temporary files; no real credentials are needed.
@@ -362,7 +369,8 @@ have not been established by local tests or the app's Switch confirmation.
 
 - Playback starts while the MP3 downloads into RAM, at most 64 MiB per track;
   cached songs play from SD. A network stall longer than 15 seconds ends the
-  track. No seeking, scrobbling, or offline library browser is implemented.
+  track. Remote seeking requires a fully buffered or cached song with a known
+  duration. Scrobbling and offline library browsing are unavailable.
 - Navidrome must support MP3 transcoding for non-MP3 sources.
 - Lyrics synchronization uses an estimated playback clock, without word-level
   karaoke or audio-device latency adjustment.

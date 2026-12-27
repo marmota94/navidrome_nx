@@ -47,7 +47,9 @@ struct Transfer {
     size_t written = 0;
     bool allocationFailed = false;
     // Receives the body instead of `bytes`; returning false aborts the transfer.
-    std::function<bool(const char*, size_t)> sink = nullptr;
+    std::function<bool(const char*, size_t, curl_off_t)> sink = nullptr;
+    CURL* handle = nullptr;
+    curl_off_t contentLength = -1;
     const std::atomic<bool>* apiCancelled = nullptr;
     const std::atomic<bool>* cancelled = nullptr;
     static int progress(void* context, curl_off_t, curl_off_t, curl_off_t, curl_off_t) {
@@ -61,7 +63,8 @@ struct Transfer {
             return 0;
         }
         if (out.sink) {
-            if (!out.sink(data, size * count)) return 0;
+            if (!out.written) curl_easy_getinfo(out.handle, CURLINFO_CONTENT_LENGTH_DOWNLOAD_T, &out.contentLength);
+            if (!out.sink(data, size * count, out.contentLength)) return 0;
             out.written += size * count;
             return size * count;
         }
@@ -129,6 +132,7 @@ class Api {
         auto recycle = [this](CURL* handle) { returnRequest(handle); };
         std::unique_ptr<CURL, decltype(recycle)> curl(takeRequest(), recycle);
         if (!curl) throw ApiError("http_client");
+        output.handle = curl.get();
         output.apiCancelled = &cancelled;
         curl_easy_setopt(curl.get(), CURLOPT_URL, url.c_str());
         if (form) {
@@ -147,8 +151,8 @@ class Api {
             curl_easy_setopt(curl.get(), CURLOPT_LOW_SPEED_LIMIT, 1L);
             curl_easy_setopt(curl.get(), CURLOPT_LOW_SPEED_TIME, 15L);
         } else curl_easy_setopt(curl.get(), CURLOPT_TIMEOUT, 30L);
-        // Transfer::limit counts decoded bytes.
-        curl_easy_setopt(curl.get(), CURLOPT_ACCEPT_ENCODING, "");
+        // Stream offsets must match Content-Length. Other responses can use compression.
+        curl_easy_setopt(curl.get(), CURLOPT_ACCEPT_ENCODING, output.sink ? "identity" : "");
         if (share) curl_easy_setopt(curl.get(), CURLOPT_SHARE, share.get());
         curl_easy_setopt(curl.get(), CURLOPT_NOSIGNAL, 1L);
         curl_easy_setopt(curl.get(), CURLOPT_NOPROGRESS, 0L);
@@ -229,7 +233,7 @@ public:
     }
     // Hands the body to `sink` as it arrives; setting `stop` aborts the transfer.
     void download(const std::string& endpoint, const std::vector<std::pair<std::string, std::string>>& params,
-        const std::string& salt, size_t limit, std::function<bool(const char*, size_t)> sink,
+        const std::string& salt, size_t limit, std::function<bool(const char*, size_t, curl_off_t)> sink,
         const std::atomic<bool>* stop = nullptr) const {
         Transfer output{{}, limit};
         output.sink = std::move(sink);

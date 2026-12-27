@@ -16,15 +16,17 @@ class StreamBuffer {
     mutable std::condition_variable changed;
     std::vector<std::unique_ptr<char[]>> chunks;
     size_t length = 0;
+    curl_off_t contentLength = -1;
     bool complete = false, failed = false;
-    bool playbackPaused = true, waitingForData = false;
+    bool playbackStarted = false, playbackPaused = true, waitingForData = false;
     PlaybackClock playbackClock;
     std::exception_ptr error;
     std::atomic<bool> stopped{false}, exited{false}, completionFailed{false};
     std::thread worker;
-    bool append(const char* data, size_t size) {
+    bool append(const char* data, size_t size, curl_off_t total) {
         if (stopped) return false;
         std::lock_guard<std::mutex> guard(mutex);
+        contentLength = total;
         try {
             while (size) {
                 if (length == chunks.size() * ChunkSize) chunks.emplace_back(new char[ChunkSize]);
@@ -37,17 +39,24 @@ class StreamBuffer {
         return true;
     }
 public:
-    // `completed` runs on the download thread once every byte has arrived; returning false is reported by takeCompletionFailure().
+    // Only cache a complete download after the mixer accepts it. API errors can arrive with HTTP 200.
     StreamBuffer(const Api& api, std::vector<std::pair<std::string, std::string>> params, std::string salt,
         size_t limit, std::function<bool(const StreamBuffer&)> completed = {}) {
         worker = std::thread([this, &api, params = std::move(params), salt = std::move(salt), limit, completed = std::move(completed)] {
             try {
-                api.download("stream", params, salt, limit, [this](const char* data, size_t size) { return append(data, size); }, &stopped);
+                api.download("stream", params, salt, limit, [this](const char* data, size_t size, curl_off_t total) {
+                    return append(data, size, total);
+                }, &stopped);
                 { std::lock_guard<std::mutex> guard(mutex); complete = true; }
                 changed.notify_all();
                 if (completed) {
-                    try { if (!completed(*this)) completionFailed = true; }
-                    catch (...) { completionFailed = true; }
+                    std::unique_lock<std::mutex> guard(mutex);
+                    changed.wait(guard, [this] { return playbackStarted || stopped; });
+                    if (playbackStarted) {
+                        guard.unlock();
+                        try { if (!completed(*this)) completionFailed = true; }
+                        catch (...) { completionFailed = true; }
+                    }
                 }
             } catch (...) {
                 { std::lock_guard<std::mutex> guard(mutex); failed = true; error = std::current_exception(); }
@@ -74,6 +83,10 @@ public:
     void setPlaybackPaused(bool paused) {
         std::lock_guard<std::mutex> guard(mutex);
         playbackPaused = paused;
+        if (!paused && !playbackStarted) {
+            playbackStarted = true;
+            changed.notify_all();
+        }
         if (paused) playbackClock.pause();
         else if (!waitingForData) playbackClock.resume();
     }
@@ -88,7 +101,9 @@ public:
     // Blocks until bytes past `position` exist or the download ends; returns 0 at the end.
     size_t read(size_t position, char* output, size_t size) {
         std::unique_lock<std::mutex> guard(mutex);
-        const auto ready = [&] { return length > position || complete || failed || stopped; };
+        // A decoder probing beyond the final byte must not wait for the whole track.
+        const auto ready = [&] { return length > position || complete || failed || stopped
+            || (position > length && contentLength >= 0 && position >= static_cast<size_t>(contentLength)); };
         if (!ready()) {
             waitingForData = true;
             playbackClock.pause();

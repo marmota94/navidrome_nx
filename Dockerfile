@@ -8,6 +8,7 @@ COPY . .
 RUN --mount=type=cache,target=/app/build.aurore make -j4
 
 FROM toolchain AS overlay-build
+ARG NAVIDROME_VERSION
 COPY . .
 RUN make -C overlay -j4
 RUN make -C vendor/sys-tune/sys-tune/nxExt -j4 && \

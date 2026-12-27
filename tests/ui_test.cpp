@@ -104,6 +104,19 @@ AURORE_TEST(all_app_screens) {
     AURORE_CHECK(wait([&] { return h.hasText(playingState); }));
     tap("player/stop");
     AURORE_CHECK(!Mix_PlayingMusic());
+    AURORE_CHECK(press("player/pause"));
+    AURORE_CHECK(idle() && Mix_PlayingMusic());
+    tap("player/stop");
+    preferences.cacheSongs = true;
+    AURORE_CHECK(press("library/item/song-3"));
+    AURORE_CHECK(idle() && !Mix_PlayingMusic());
+    AURORE_CHECK(SongCache().downloads().empty());
+    AURORE_CHECK(press("player/pause"));
+    AURORE_CHECK(idle() && Mix_PlayingMusic());
+    AURORE_CHECK(wait([] { return !SongCache().downloads().empty(); }));
+    tap("player/stop");
+    preferences.cacheSongs = false;
+    for (const auto& item : SongCache().downloads()) SongCache().eraseDownload(item.filename);
     tap("app/playlists"); AURORE_CHECK(hasItem("playlist-0")); tap("library/item/playlist-0"); AURORE_CHECK(hasItem("song-0")); image("playlist-tracks");
     tap("library/view"); // List to Grid.
     auto showPlaylistCover = [&](int index) {
@@ -470,6 +483,8 @@ AURORE_TEST(all_app_screens) {
         }
         send(R"({"action":"stop","receipt":"before-session-options"})");
         complete("before-session-options");
+        tap("app/playlists");
+        AURORE_CHECK(hasItem("saved-playlist-0"));
         const auto beforeBatch = request("/api/state");
         const auto queueBeforeBatch = json_object_get(beforeBatch.get(), "queue");
         const auto beforeCount = json_integer_value(json_object_get(queueBeforeBatch, "count"));
@@ -514,6 +529,8 @@ AURORE_TEST(all_app_screens) {
         send(R"({"action":"mute","muted":false,"receipt":"unmute-output"})");
         complete("unmute-output");
 
+        send(R"({"action":"playlist_reorder","id":"partial","position":1,"destination":0,"sourceId":"song-1","targetId":"song-0","receipt":"partial-reorder"})");
+        complete("partial-reorder", aurore::getStr("app/remote_playlist_changed"));
         send(R"({"action":"playlist_append","id":"saved-playlist-0","ids":["song-12","song-13"],"receipt":"playlist-add-selected"})");
         complete("playlist-add-selected");
         send(R"({"action":"playlist_rename","id":"saved-playlist-0","name":"Evening set & extras","receipt":"playlist-rename"})");

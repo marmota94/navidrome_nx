@@ -20,12 +20,15 @@ int main(int argc, char** argv) {
         size_t total = stream.read(0, buffer, sizeof(buffer));
         assert(total > 0 && std::chrono::steady_clock::now() - start < std::chrono::milliseconds(800));
         assert(stream.size() == -1);
+        assert(stream.read(4 * 1024 * 1024, buffer, 1) == 0);
+        assert(stream.size() == -1);
         while (const auto count = stream.read(total, buffer, sizeof(buffer))) {
             for (size_t i = 0; i < count; ++i) assert(buffer[i] == 'x');
             total += count;
         }
         assert(total == 4 * 1024 * 1024 && stream.size() == 4 * 1024 * 1024);
         stream.check();
+        stream.setPlaybackPaused(false);
         while (!stream.finished()) std::this_thread::sleep_for(std::chrono::milliseconds(10));
         assert(completed && stream.takeCompletionFailure() && !stream.takeCompletionFailure());
     }

@@ -84,7 +84,7 @@ namespace tune::impl {
             }
 
             bool Swap(u32 src, u32 dst, ShuffleMode shuffle) {
-                if (src >= Size() || dst >+ Size()) {
+                if (src >= Size() || dst >= Size()) {
                     return false;
                 }
 
@@ -256,7 +256,7 @@ namespace tune::impl {
         static_assert((sizeof(AudioMemoryPool[0]) % 0x2000) == 0, "Audio Memory pool needs to be page aligned!");
 
         std::atomic<bool> g_should_pause{false};
-        bool g_should_run        = true;
+        std::atomic<bool> g_should_run{true};
         // Protected by g_mutex. Cancelled by explicit transport changes.
         bool g_waiting_for_next = false;
 
@@ -419,8 +419,8 @@ namespace tune::impl {
             }
         }
 
-        /* Run as long as we aren't stopped and no error has been encountered. */
         while (g_should_run) {
+            char path[PATH_SIZE_MAX];
             {
                 std::scoped_lock lk(g_mutex);
 
@@ -432,6 +432,7 @@ namespace tune::impl {
                     continue;
                 } else {
                     g_current = g_playlist.Get(g_queue_position, g_shuffle);
+                    std::snprintf(path, sizeof(path), "%s", g_playlist.GetPath(g_current));
                     g_status = PlayerStatus::Playing;
                 }
             }
@@ -442,13 +443,14 @@ namespace tune::impl {
                 continue;
             }
 
-            /* Only play if playing and we have a track queued. */
-            Result rc = PlayTrack(g_playlist.GetPath(g_current));
-
-            /* Log error. */
-            if (R_FAILED(rc)) {
-                /* Remove track if something went wrong. */
-                Remove(g_queue_position);
+            if (R_FAILED(PlayTrack(path))) {
+                // A replacement queue can reuse the failed track's slot while the file opens.
+                std::scoped_lock lk(g_mutex);
+                if (g_status == PlayerStatus::Playing && g_playlist.Get(g_queue_position, g_shuffle).id == g_current.id) {
+                    g_playlist.Remove(g_queue_position, g_shuffle);
+                    g_waiting_for_next = false;
+                    g_status = PlayerStatus::FetchNext;
+                }
             }
         }
 
@@ -622,6 +624,7 @@ namespace tune::impl {
 
     Result GetCurrentQueueItem(CurrentStats *out, char *buffer, size_t buffer_size) {
         std::scoped_lock lock(g_source_mutex, g_mutex);
+        R_UNLESS(g_status == PlayerStatus::Playing, tune::NotPlaying);
         R_UNLESS(g_source != nullptr, tune::NotPlaying);
         R_UNLESS(g_source->IsOpen(), tune::NotPlaying);
 
@@ -648,7 +651,6 @@ namespace tune::impl {
         g_status = PlayerStatus::FetchNext;
     }
 
-    // currently unused (and untested).
     void MoveQueueItem(u32 src, u32 dst) {
         std::scoped_lock lk(g_mutex);
 
@@ -659,6 +661,8 @@ namespace tune::impl {
         g_waiting_for_next = false;
         if (g_queue_position == src) {
             g_queue_position = dst;
+        } else if (g_queue_position == dst) {
+            g_queue_position = src;
         }
     }
 
